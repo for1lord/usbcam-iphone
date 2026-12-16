@@ -36,6 +36,7 @@ static _Atomic int gClientCount = 0;
 static _Atomic int gH264ClientCount = 0;
 static _Atomic int gForceKeyframe = 0;
 static _Atomic int gResIndex = 0; // 0 Auto, 1..4 360p..1080p, 5 4K
+static _Atomic int gDeviceOrientation = UIDeviceOrientationPortrait;
 static const char *kResNames[] = {"Auto", "360p", "480p", "720p", "1080p", "4K"};
 
 static void resolutionBox(int idx, CGFloat *w, CGFloat *h) {
@@ -252,6 +253,9 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor blackColor];
     [self loadSettings];
+    [[UIDevice currentDevice] beginGeneratingDeviceOrientationNotifications];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(deviceOrientationChanged:) name:UIDeviceOrientationDidChangeNotification object:nil];
+    [self updateDeviceOrientation];
 
     self.clients = [NSMutableArray array];
     self.h264Clients = [NSMutableArray array];
@@ -347,6 +351,18 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
     dispatch_async(dispatch_get_main_queue(), ^{
         [self updateLabels];
     });
+}
+
+- (void)updateDeviceOrientation {
+    UIDeviceOrientation o = [UIDevice currentDevice].orientation;
+    if (o == UIDeviceOrientationPortrait || o == UIDeviceOrientationPortraitUpsideDown ||
+        o == UIDeviceOrientationLandscapeLeft || o == UIDeviceOrientationLandscapeRight) {
+        atomic_store(&gDeviceOrientation, (int)o);
+    }
+}
+
+- (void)deviceOrientationChanged:(NSNotification *)note {
+    [self updateDeviceOrientation];
 }
 
 - (void)settingsTapped {
@@ -1143,7 +1159,18 @@ static void H264OutputCallback(void *refCon, void *sourceFrameRefCon, OSStatus s
     CIImage *ci = [CIImage imageWithCVPixelBuffer:pb];
     CGFloat sw = ci.extent.size.width, sh = ci.extent.size.height;
     if (sw > 0 && sh > 0) {
-        ci = [ci imageByApplyingTransform:CGAffineTransformMake(0, -1, 1, 0, 0, sw)];
+        CGAffineTransform t = CGAffineTransformMake(0, -1, 1, 0, 0, sw);
+        int orientation = atomic_load(&gDeviceOrientation);
+        if (orientation == UIDeviceOrientationLandscapeLeft) {
+            t = CGAffineTransformIdentity;
+        } else if (orientation == UIDeviceOrientationLandscapeRight) {
+            t = CGAffineTransformMake(-1, 0, 0, -1, sw, sh);
+        } else if (orientation == UIDeviceOrientationPortraitUpsideDown) {
+            t = CGAffineTransformMake(0, 1, -1, 0, sh, 0);
+        }
+        if (!CGAffineTransformIsIdentity(t)) {
+            ci = [ci imageByApplyingTransform:t];
+        }
     }
     CGFloat tw = 1280, th = 720;
     resolutionBox(atomic_load(&gResIndex), &tw, &th);
