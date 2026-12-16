@@ -219,8 +219,10 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
     double iso = [d objectForKey:@"iso"] ? [d doubleForKey:@"iso"] : 100.0;
     double ms = [d objectForKey:@"ms"] ? [d doubleForKey:@"ms"] : 10.0;
     int res = [d objectForKey:@"res"] ? [d integerForKey:@"res"] : 0;
+    BOOL hasRotOffset = [d objectForKey:@"rotOffset"] != nil;
+    BOOL hasNewRot = hasRotOffset || [d objectForKey:@"autoRot"] != nil;
     int autoRot = [d objectForKey:@"autoRot"] ? [d integerForKey:@"autoRot"] : ([d objectForKey:@"rot"] ? [d integerForKey:@"rot"] : 0);
-    int rotOffset = [d objectForKey:@"rotOffset"] ? [d integerForKey:@"rotOffset"] : 0;
+    int rotOffset = hasRotOffset ? [d integerForKey:@"rotOffset"] : (hasNewRot ? 0 : 1);
     atomic_store(&gResIndex, (int)clampd(res, 0, 5));
     atomic_store(&gAutoRotation, ((autoRot % 4) + 4) % 4);
     atomic_store(&gRotationOffset, ((rotOffset % 4) + 4) % 4);

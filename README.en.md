@@ -15,7 +15,7 @@ Turns an iPhone into a regular Windows webcam for Zoom, Discord, Chrome, OBS and
 - Up to 240 fps (depends on camera format), real FPS shown in the app and web panel.
 - Resolutions up to 4K, chosen from dropdowns on iPhone and in the web panel.
 - Front/back camera, zoom, ISO, shutter, autofocus, quality/bitrate.
-- Auto-rotation for device orientation plus manual `0/90/180/270°` rotation offset for flat/horizontal positions (`0°` is upright).
+- Auto-rotation for device orientation plus manual `0/90/180/270°` rotation offset for flat/horizontal positions (default `90°`).
 - Settings persist in `NSUserDefaults` on iPhone.
 - PC binaries need no third-party DLLs, only standard Windows libraries.
 - MJPEG fallback for older iPhone app builds.
