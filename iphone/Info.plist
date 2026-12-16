@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>USBCam</string>
+	<key>CFBundleDisplayName</key>
+	<string>USBCam</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.lanze.usbcam</string>
+	<key>CFBundleExecutable</key>
+	<string>USBCam</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.1</string>
+	<key>CFBundleVersion</key>
+	<string>2</string>
+	<key>MinimumOSVersion</key>
+	<string>15.0</string>
+	<key>LSRequiresIPhoneOS</key>
+	<true/>
+	<key>UIDeviceFamily</key>
+	<array><integer>1</integer></array>
+	<key>UISupportedInterfaceOrientations</key>
+	<array><string>UIInterfaceOrientationPortrait</string></array>
+	<key>UIRequiredDeviceCapabilities</key>
+	<array><string>arm64</string></array>
+	<key>NSCameraUsageDescription</key>
+	<string>Camera is streamed to your computer over USB.</string>
+	<key>UILaunchScreen</key>
+	<dict/>
+</dict>
+</plist>

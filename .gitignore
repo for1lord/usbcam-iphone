@@ -1,0 +1,11 @@
+dist/
+sdk/
+*.exe
+*.dll
+*.ipa
+*.o
+*.ppm
+*.png
+*.264
+*.raw
+iphone/USBCam
