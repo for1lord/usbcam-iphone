@@ -52,10 +52,10 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Clang "C:\path\to\llvm-min
 Ручные команды:
 
 ```powershell
-clang++ --target=x86_64-w64-windows-gnu -std=c++17 -O2 -mwindows -o USBCamPC.exe USBCamPC.cpp `
+clang++ --target=x86_64-w64-windows-gnu -std=c++17 -O2 -mwindows -static -o USBCamPC.exe USBCamPC.cpp `
   -lws2_32 -lgdiplus -lshlwapi -lole32 -luser32 -lgdi32 -ladvapi32 -lshell32 `
   -lmfplat -lmfuuid -lwmcodecdspuuid -lstrmiids -lmf
-clang++ --target=x86_64-w64-windows-gnu -std=c++17 -O2 -shared -o USBCamVirtualCam.dll virtualcam.cpp `
+clang++ --target=x86_64-w64-windows-gnu -std=c++17 -O2 -shared -static -o USBCamVirtualCam.dll virtualcam.cpp `
   -lstrmiids -lole32 -loleaut32 -luuid -ladvapi32
 ```
 
