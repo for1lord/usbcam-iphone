@@ -22,7 +22,7 @@ static const GUID kVideoInputCategory = {0x860bb310, 0x5d01, 0x11d0, {0xbd, 0x3b
 static const wchar_t *kFriendlyName = L"USB Cam (iPhone)";
 static const wchar_t *kFilterClsidStr = L"{7C3E4B61-9A2D-4E8F-9B11-2A5C7DE01F42}";
 
-static const int kFps = 30;
+static const int kFps = 60;
 static const REFERENCE_TIME kFrameDur = 10000000 / kFps;
 
 static volatile LONG g_cDllRefs = 0;
@@ -752,16 +752,26 @@ void CamFilter::Render(int tw, int th, const GUID &subtype, std::vector<uint8_t>
         }
     } else if (subtype == MEDIASUBTYPE_RGB32) {
         for (int y = 0; y < dh; y++) {
-            float sy = ((y + 0.5f) * sh / dh) - 0.5f;
             uint8_t *row = out.data() + ((size_t)(y + y0) * tw + x0) * 4;
-            for (int x = 0; x < dw; x++) {
-                float sx = ((x + 0.5f) * sw / dw) - 0.5f;
-                uint8_t rgb[3];
-                InterpRGB(src.data(), sw, sh, sx, sy, rgb);
-                row[x * 4 + 0] = rgb[2];
-                row[x * 4 + 1] = rgb[1];
-                row[x * 4 + 2] = rgb[0];
-                row[x * 4 + 3] = 255;
+            if (dw == sw && dh == sh) {
+                const uint8_t *srow = src.data() + (size_t)y * sw * 3;
+                for (int x = 0; x < dw; x++) {
+                    row[x * 4 + 0] = srow[x * 3 + 2];
+                    row[x * 4 + 1] = srow[x * 3 + 1];
+                    row[x * 4 + 2] = srow[x * 3 + 0];
+                    row[x * 4 + 3] = 255;
+                }
+            } else {
+                float sy = ((y + 0.5f) * sh / dh) - 0.5f;
+                for (int x = 0; x < dw; x++) {
+                    float sx = ((x + 0.5f) * sw / dw) - 0.5f;
+                    uint8_t rgb[3];
+                    InterpRGB(src.data(), sw, sh, sx, sy, rgb);
+                    row[x * 4 + 0] = rgb[2];
+                    row[x * 4 + 1] = rgb[1];
+                    row[x * 4 + 2] = rgb[0];
+                    row[x * 4 + 3] = 255;
+                }
             }
         }
     } else {
@@ -858,7 +868,7 @@ void CamFilter::Worker() {
         }
         sample->Release();
 
-        next += std::chrono::milliseconds(1000 / kFps);
+        next += std::chrono::microseconds(1000000 / kFps);
         auto now = std::chrono::steady_clock::now();
         if (next > now) std::this_thread::sleep_until(next);
         else if (now - next > std::chrono::milliseconds(200)) next = now;

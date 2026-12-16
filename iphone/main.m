@@ -36,7 +36,7 @@ static _Atomic int gClientCount = 0;
 static _Atomic int gH264ClientCount = 0;
 static _Atomic int gForceKeyframe = 0;
 static _Atomic int gResIndex = 0; // 0 Auto, 1..4 360p..1080p, 5 4K
-static _Atomic int gDeviceOrientation = UIDeviceOrientationPortrait;
+static _Atomic int gRotation = 0; // 0..3 = 0/90/180/270 degrees clockwise
 static const char *kResNames[] = {"Auto", "360p", "480p", "720p", "1080p", "4K"};
 
 static void resolutionBox(int idx, CGFloat *w, CGFloat *h) {
@@ -71,6 +71,7 @@ static const char *kControlHTML =
 "<div class='row'><label>FPS <span id='fpsv'></span></label><input id='fps' type='range' min='1' max='240'></div>"
 "<div class='row'><label>Zoom <span id='zv'></span></label><input id='zoom' type='range' min='1' max='5' step='0.1'></div>"
 "<div class='row'><label>Resolution</label><select id='res'></select></div>"
+"<div class='row'><label>Rotation</label><select id='rot'><option value='0'>0°</option><option value='90'>90°</option><option value='180'>180°</option><option value='270'>270°</option></select></div>"
 "<div class='row'><label>ISO <span id='isov'></span></label><input id='iso' type='range' step='1'></div>"
 "<div class='row'><label>Shutter ms <span id='msv'></span></label><input id='ms' type='range' step='0.1'></div>"
 "<div class='row'><button id='cam'>Camera</button><button id='focus'>Autofocus</button>"
@@ -86,7 +87,7 @@ static const char *kControlHTML =
 "$('q').value=p.q;$('qv').textContent=p.q+'%';"
 "$('fps').max=p.maxFps;$('fps').value=p.fps;$('fpsv').textContent=fpsText(p);"
 "$('zoom').max=p.maxZoom;$('zoom').value=p.zoom;$('zv').textContent=Number(p.zoom).toFixed(1)+'x';"
-"$('res').value=p.res||0;"
+"$('res').value=p.res||0;$('rot').value=p.rot||0;"
 "$('iso').min=p.isoMin;$('iso').max=p.isoMax;$('iso').value=p.iso;$('isov').textContent=Math.round(p.iso);"
 "var m=Math.min(p.msMax,500);$('ms').min=Number(p.msMin).toFixed(2);$('ms').max=m;$('ms').value=Math.min(p.ms,m);"
 "$('msv').textContent=Number(p.ms).toFixed(1);"
@@ -102,6 +103,7 @@ static const char *kControlHTML =
 "$('manual').onchange=function(){set('manual='+(this.checked?1:0))};"
 "$('cam').onclick=function(){set('cam='+(P.cam==2?'back':'front'))};"
 "$('res').onchange=function(){set('res='+this.value)};"
+"$('rot').onchange=function(){set('rot='+this.value)};"
 "$('focus').onclick=function(){set('focus=1')};"
 "refresh();setInterval(function(){fetch('/params').then(function(r){return r.json()}).then(function(p){$('kbps').textContent=p.kbps+' kbps'+(p.outW?' | '+p.outW+'x'+p.outH:'');$('fpsv').textContent=fpsText(p)})},1000);"
 "</script></body></html>";
@@ -194,6 +196,7 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
 @property (nonatomic, strong) UILabel *shutterLabel;
 @property (nonatomic, strong) UIButton *cameraButton;
 @property (nonatomic, strong) UIButton *focusButton;
+@property (nonatomic, strong) UIButton *rotateButton;
 @property (nonatomic, strong) UISwitch *manualSwitch;
 @end
 
@@ -215,7 +218,9 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
     double iso = [d objectForKey:@"iso"] ? [d doubleForKey:@"iso"] : 100.0;
     double ms = [d objectForKey:@"ms"] ? [d doubleForKey:@"ms"] : 10.0;
     int res = [d objectForKey:@"res"] ? [d integerForKey:@"res"] : 0;
+    int rot = [d objectForKey:@"rot"] ? [d integerForKey:@"rot"] : 0;
     atomic_store(&gResIndex, (int)clampd(res, 0, 5));
+    atomic_store(&gRotation, ((rot % 4) + 4) % 4);
     atomic_store(&gJpegQuality, clampd(q, 0.1, 1.0));
     atomic_store(&gTargetFPS, (int)clampd(fps, 1, 240));
     atomic_store(&gZoom, zoom < 1.0 ? 1.0 : zoom);
@@ -235,6 +240,7 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
     [d setDouble:atomic_load(&gISO) forKey:@"iso"];
     [d setDouble:atomic_load(&gShutterMs) forKey:@"ms"];
     [d setInteger:atomic_load(&gResIndex) forKey:@"res"];
+    [d setInteger:atomic_load(&gRotation) forKey:@"rot"];
 }
 
 - (UILabel *)makeLabel {
@@ -328,11 +334,18 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
     [self.focusButton setTitle:@"Autofocus" forState:UIControlStateNormal];
     [self.focusButton addTarget:self action:@selector(focusTapped) forControlEvents:UIControlEventTouchUpInside];
 
+    self.rotateButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.rotateButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.rotateButton.backgroundColor = [UIColor colorWithWhite:0.25 alpha:1.0];
+    self.rotateButton.layer.cornerRadius = 8;
+    [self.rotateButton setTitle:@"Rotate: 0°" forState:UIControlStateNormal];
+    [self.rotateButton addTarget:self action:@selector(rotateTapped) forControlEvents:UIControlEventTouchUpInside];
+
     self.manualSwitch = [[UISwitch alloc] init];
     self.manualSwitch.on = atomic_load(&gManualExposure) != 0;
     [self.manualSwitch addTarget:self action:@selector(manualChanged:) forControlEvents:UIControlEventValueChanged];
 
-    for (UIView *v in @[self.qualityLabel, self.qualitySlider, self.fpsLabel, self.fpsSlider, self.zoomLabel, self.zoomSlider, self.resolutionLabel, self.resolutionButton, self.isoLabel, self.isoSlider, self.shutterLabel, self.shutterSlider, self.cameraButton, self.focusButton, self.manualSwitch]) {
+    for (UIView *v in @[self.qualityLabel, self.qualitySlider, self.fpsLabel, self.fpsSlider, self.zoomLabel, self.zoomSlider, self.resolutionLabel, self.resolutionButton, self.isoLabel, self.isoSlider, self.shutterLabel, self.shutterSlider, self.cameraButton, self.focusButton, self.rotateButton, self.manualSwitch]) {
         [self.panel addSubview:v];
     }
 
@@ -357,9 +370,15 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
 
 - (void)updateDeviceOrientation {
     UIDeviceOrientation o = [UIDevice currentDevice].orientation;
-    if (o == UIDeviceOrientationPortrait || o == UIDeviceOrientationPortraitUpsideDown ||
-        o == UIDeviceOrientationLandscapeLeft || o == UIDeviceOrientationLandscapeRight) {
-        atomic_store(&gDeviceOrientation, (int)o);
+    int rot = -1;
+    if (o == UIDeviceOrientationLandscapeLeft) rot = 0;
+    else if (o == UIDeviceOrientationPortrait) rot = 1;
+    else if (o == UIDeviceOrientationLandscapeRight) rot = 2;
+    else if (o == UIDeviceOrientationPortraitUpsideDown) rot = 3;
+    if (rot >= 0 && rot != atomic_load(&gRotation)) {
+        atomic_store(&gRotation, rot);
+        [self persistSettings];
+        dispatch_async(dispatch_get_main_queue(), ^{ [self updateLabels]; });
     }
 }
 
@@ -396,6 +415,7 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
     self.cameraButton.frame = CGRectMake(12, by, 118, 36);
     self.focusButton.frame = CGRectMake(136, by, 100, 36);
     self.manualSwitch.frame = CGRectMake(w - 64, by + 2, 51, 31);
+    self.rotateButton.frame = CGRectMake(12, by + 44, 140, 36);
 }
 
 - (void)updateLabels {
@@ -419,6 +439,7 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
     self.isoLabel.text = [NSString stringWithFormat:@"ISO %d", (int)lroundf(self.isoSlider.value)];
     self.shutterLabel.text = [NSString stringWithFormat:@"Shutter %.1f ms", self.shutterSlider.value];
     [self.cameraButton setTitle:(atomic_load(&gCameraPos) == 2 ? @"Camera: front" : @"Camera: back") forState:UIControlStateNormal];
+    [self.rotateButton setTitle:[NSString stringWithFormat:@"Rotate: %d°", (atomic_load(&gRotation) & 3) * 90] forState:UIControlStateNormal];
     BOOL manual = atomic_load(&gManualExposure) != 0;
     self.manualSwitch.on = manual;
     self.isoSlider.enabled = manual;
@@ -506,6 +527,15 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
     });
 }
 
+- (void)setRotationQuarter:(int)r {
+    r = ((r % 4) + 4) % 4;
+    atomic_store(&gRotation, r);
+    [self persistSettings];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self updateLabels];
+    });
+}
+
 - (void)setCameraPosition:(int)pos {
     if (pos != 1 && pos != 2) return;
     if (pos == atomic_load(&gCameraPos)) return;
@@ -549,6 +579,10 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
 - (void)cameraTapped {
     int pos = (atomic_load(&gCameraPos) == 2) ? 1 : 2;
     [self setCameraPosition:pos];
+}
+
+- (void)rotateTapped {
+    [self setRotationQuarter:atomic_load(&gRotation) + 1];
 }
 
 - (void)focusTapped {
@@ -1056,7 +1090,8 @@ static void H264OutputCallback(void *refCon, void *sourceFrameRefCon, OSStatus s
         @"fpsActual": @(atomic_load(&gActualFPS)),
         @"outW": @(atomic_load(&gOutW)),
         @"outH": @(atomic_load(&gOutH)),
-        @"res": @(atomic_load(&gResIndex))
+        @"res": @(atomic_load(&gResIndex)),
+        @"rot": @((atomic_load(&gRotation) & 3) * 90)
     };
     NSError *err = nil;
     NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:&err];
@@ -1098,6 +1133,7 @@ static void H264OutputCallback(void *refCon, void *sourceFrameRefCon, OSStatus s
         if (query_get(path, "fps", val, sizeof(val))) [self setFPSValue:atoi(val)];
         if (query_get(path, "zoom", val, sizeof(val))) [self setZoomValue:atof(val)];
         if (query_get(path, "res", val, sizeof(val))) [self setResolutionIndex:atoi(val)];
+        if (query_get(path, "rot", val, sizeof(val))) [self setRotationQuarter:(atoi(val) + 45) / 90];
         BOOL haveIso = query_get(path, "iso", val, sizeof(val));
         double iso = haveIso ? atof(val) : 0;
         BOOL haveMs = query_get(path, "ms", val, sizeof(val));
@@ -1169,15 +1205,11 @@ static void H264OutputCallback(void *refCon, void *sourceFrameRefCon, OSStatus s
     CIImage *ci = [CIImage imageWithCVPixelBuffer:pb];
     CGFloat sw = ci.extent.size.width, sh = ci.extent.size.height;
     if (sw > 0 && sh > 0) {
-        CGAffineTransform t = CGAffineTransformMake(0, -1, 1, 0, 0, sw);
-        int orientation = atomic_load(&gDeviceOrientation);
-        if (orientation == UIDeviceOrientationLandscapeLeft) {
-            t = CGAffineTransformIdentity;
-        } else if (orientation == UIDeviceOrientationLandscapeRight) {
-            t = CGAffineTransformMake(-1, 0, 0, -1, sw, sh);
-        } else if (orientation == UIDeviceOrientationPortraitUpsideDown) {
-            t = CGAffineTransformMake(0, 1, -1, 0, sh, 0);
-        }
+        int rot = atomic_load(&gRotation) & 3;
+        CGAffineTransform t = CGAffineTransformIdentity;
+        if (rot == 1) t = CGAffineTransformMake(0, 1, -1, 0, sh, 0);
+        else if (rot == 2) t = CGAffineTransformMake(-1, 0, 0, -1, sw, sh);
+        else if (rot == 3) t = CGAffineTransformMake(0, -1, 1, 0, 0, sw);
         if (!CGAffineTransformIsIdentity(t)) {
             ci = [ci imageByApplyingTransform:t];
         }
