@@ -160,7 +160,9 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
 @property (nonatomic, strong) dispatch_queue_t sessionQueue;
 @property (nonatomic, strong) NSMutableArray<NSNumber *> *clients;
 @property (nonatomic, assign) int listenFD;
-@property (nonatomic, assign) double lastSentTime;
+@property (nonatomic, assign) double nextSendPts;
+@property (nonatomic, assign) double lastPts;
+@property (nonatomic, assign) int pacingFps;
 @property (nonatomic, strong) NSData *latestPacket;
 @property (nonatomic, strong) NSLock *packetLock;
 @property (nonatomic, assign) BOOL packetScheduled;
@@ -873,7 +875,7 @@ static void H264OutputCallback(void *refCon, void *sourceFrameRefCon, OSStatus s
         if (d.width < (int)dw || d.height < (int)dh) continue;
         if (![self format:f supportsFPS:target]) continue;
         int mf = [self maxIntFPSForFormat:f];
-        if (!best || px < bestPx || (px == bestPx && mf > bestRate)) {
+        if (!best || px < bestPx || (px == bestPx && mf < bestRate)) {
             best = f; bestPx = px; bestRate = mf;
         }
     }
@@ -1146,13 +1148,21 @@ static void H264OutputCallback(void *refCon, void *sourceFrameRefCon, OSStatus s
         atomic_store(&gKbps, 0);
         return;
     }
-    double now = CACurrentMediaTime();
     int fps = atomic_load(&gTargetFPS);
     int maxF = atomic_load(&gMaxFPS);
     if (maxF > 0 && fps > maxF) fps = maxF;
     if (fps < 1) fps = 1;
-    if (self.lastSentTime > 0 && now - self.lastSentTime < 1.0 / fps - 0.003) return;
-    self.lastSentTime = now;
+    CMTime samplePts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+    double pts = CMTIME_IS_VALID(samplePts) ? CMTimeGetSeconds(samplePts) : CACurrentMediaTime();
+    double period = 1.0 / fps;
+    if (self.pacingFps != fps || self.lastPts <= 0 || pts < self.lastPts || pts - self.lastPts > 1.0) {
+        self.pacingFps = fps;
+        self.nextSendPts = pts;
+    }
+    self.lastPts = pts;
+    if (pts + 0.0005 < self.nextSendPts) return;
+    self.nextSendPts += period;
+    if (self.nextSendPts < pts - period) self.nextSendPts = pts + period;
 
     CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!pb) return;
