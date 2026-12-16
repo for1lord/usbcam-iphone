@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <vector>
+#include <deque>
 
 struct H264NalRange {
     const uint8_t *data;
@@ -57,6 +58,7 @@ public:
         frameW = frameH = 0;
         cropX = cropY = 0;
         initialized = false;
+        pending.clear();
     }
 
     bool IsOpen() const { return initialized && mft != nullptr; }
@@ -129,17 +131,15 @@ public:
         for (int attempt = 0; attempt < 2 && !submitted; attempt++) {
             HRESULT hr = mft->ProcessInput(0, sample, 0);
             if (hr == MF_E_NOTACCEPTING) {
-                std::vector<uint8_t> dummy;
-                int dw = 0, dh = 0;
-                Drain(dummy, dw, dh);
+                DrainAll();
                 continue;
             }
-            if (FAILED(hr)) { sample->Release(); return false; }
+            if (FAILED(hr)) { sample->Release(); return PopQueued(outRgb, outW, outH); }
             submitted = true;
         }
         sample->Release();
-        if (!submitted) return false;
-        return RollOutput(outRgb, outW, outH);
+        if (submitted) DrainAll();
+        return PopQueued(outRgb, outW, outH);
     }
 
 private:
@@ -149,6 +149,12 @@ private:
     int cropX = 0, cropY = 0;
     bool initialized = false;
     std::vector<uint8_t> rgb;
+    struct QueuedFrame {
+        std::vector<uint8_t> data;
+        int w;
+        int h;
+    };
+    std::deque<QueuedFrame> pending;
 
     static inline uint8_t Clamp8(int v) {
         return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
@@ -239,21 +245,18 @@ private:
         return false;
     }
 
-    bool RollOutput(std::vector<uint8_t> &outRgb, int &outW, int &outH) {
-        std::vector<uint8_t> tmp;
-        int tw = 0, th = 0;
-        if (Drain(tmp, tw, th)) {
-            outRgb.swap(tmp);
-            outW = tw;
-            outH = th;
-            return true;
-        }
-        return false;
+    bool PopQueued(std::vector<uint8_t> &outRgb, int &outW, int &outH) {
+        if (pending.empty()) return false;
+        QueuedFrame &f = pending.front();
+        outRgb = f.data;
+        outW = f.w;
+        outH = f.h;
+        pending.pop_front();
+        return true;
     }
 
-    bool Drain(std::vector<uint8_t> &outRgb, int &outW, int &outH) {
-        bool got = false;
-        if (!mft) return false;
+    void DrainAll() {
+        if (!mft) return;
         for (int guard = 0; guard < 64; guard++) {
             MFT_OUTPUT_STREAM_INFO si;
             memset(&si, 0, sizeof(si));
@@ -293,10 +296,7 @@ private:
             }
             if (odb.pSample) {
                 if (ConvertNv12(odb.pSample)) {
-                    outRgb = rgb;
-                    outW = width;
-                    outH = height;
-                    got = true;
+                    pending.push_back({rgb, width, height});
                 }
                 odb.pSample->Release();
             } else if (allocated) {
@@ -304,7 +304,6 @@ private:
             }
             if (odb.pEvents) odb.pEvents->Release();
         }
-        return got;
     }
 
     bool ConvertNv12(IMFSample *sample) {
