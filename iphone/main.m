@@ -36,7 +36,8 @@ static _Atomic int gClientCount = 0;
 static _Atomic int gH264ClientCount = 0;
 static _Atomic int gForceKeyframe = 0;
 static _Atomic int gResIndex = 0; // 0 Auto, 1..4 360p..1080p, 5 4K
-static _Atomic int gRotation = 0; // 0..3 = 0/90/180/270 degrees clockwise
+static _Atomic int gAutoRotation = 0;   // orientation-derived raw buffer rotation, 0..3 = 0/90/180/270
+static _Atomic int gRotationOffset = 0; // user rotation offset relative to upright, 0..3 = 0/90/180/270
 static const char *kResNames[] = {"Auto", "360p", "480p", "720p", "1080p", "4K"};
 
 static void resolutionBox(int idx, CGFloat *w, CGFloat *h) {
@@ -218,9 +219,11 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
     double iso = [d objectForKey:@"iso"] ? [d doubleForKey:@"iso"] : 100.0;
     double ms = [d objectForKey:@"ms"] ? [d doubleForKey:@"ms"] : 10.0;
     int res = [d objectForKey:@"res"] ? [d integerForKey:@"res"] : 0;
-    int rot = [d objectForKey:@"rot"] ? [d integerForKey:@"rot"] : 0;
+    int autoRot = [d objectForKey:@"autoRot"] ? [d integerForKey:@"autoRot"] : ([d objectForKey:@"rot"] ? [d integerForKey:@"rot"] : 0);
+    int rotOffset = [d objectForKey:@"rotOffset"] ? [d integerForKey:@"rotOffset"] : 0;
     atomic_store(&gResIndex, (int)clampd(res, 0, 5));
-    atomic_store(&gRotation, ((rot % 4) + 4) % 4);
+    atomic_store(&gAutoRotation, ((autoRot % 4) + 4) % 4);
+    atomic_store(&gRotationOffset, ((rotOffset % 4) + 4) % 4);
     atomic_store(&gJpegQuality, clampd(q, 0.1, 1.0));
     atomic_store(&gTargetFPS, (int)clampd(fps, 1, 240));
     atomic_store(&gZoom, zoom < 1.0 ? 1.0 : zoom);
@@ -240,7 +243,8 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
     [d setDouble:atomic_load(&gISO) forKey:@"iso"];
     [d setDouble:atomic_load(&gShutterMs) forKey:@"ms"];
     [d setInteger:atomic_load(&gResIndex) forKey:@"res"];
-    [d setInteger:atomic_load(&gRotation) forKey:@"rot"];
+    [d setInteger:atomic_load(&gAutoRotation) forKey:@"autoRot"];
+    [d setInteger:atomic_load(&gRotationOffset) forKey:@"rotOffset"];
 }
 
 - (UILabel *)makeLabel {
@@ -375,10 +379,9 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
     else if (o == UIDeviceOrientationPortrait) rot = 1;
     else if (o == UIDeviceOrientationLandscapeRight) rot = 2;
     else if (o == UIDeviceOrientationPortraitUpsideDown) rot = 3;
-    if (rot >= 0 && rot != atomic_load(&gRotation)) {
-        atomic_store(&gRotation, rot);
+    if (rot >= 0 && rot != atomic_load(&gAutoRotation)) {
+        atomic_store(&gAutoRotation, rot);
         [self persistSettings];
-        dispatch_async(dispatch_get_main_queue(), ^{ [self updateLabels]; });
     }
 }
 
@@ -439,7 +442,7 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
     self.isoLabel.text = [NSString stringWithFormat:@"ISO %d", (int)lroundf(self.isoSlider.value)];
     self.shutterLabel.text = [NSString stringWithFormat:@"Shutter %.1f ms", self.shutterSlider.value];
     [self.cameraButton setTitle:(atomic_load(&gCameraPos) == 2 ? @"Camera: front" : @"Camera: back") forState:UIControlStateNormal];
-    [self.rotateButton setTitle:[NSString stringWithFormat:@"Rotate: %d°", (atomic_load(&gRotation) & 3) * 90] forState:UIControlStateNormal];
+    [self.rotateButton setTitle:[NSString stringWithFormat:@"Rotate: %d°", (atomic_load(&gRotationOffset) & 3) * 90] forState:UIControlStateNormal];
     BOOL manual = atomic_load(&gManualExposure) != 0;
     self.manualSwitch.on = manual;
     self.isoSlider.enabled = manual;
@@ -529,7 +532,7 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
 
 - (void)setRotationQuarter:(int)r {
     r = ((r % 4) + 4) % 4;
-    atomic_store(&gRotation, r);
+    atomic_store(&gRotationOffset, r);
     [self persistSettings];
     dispatch_async(dispatch_get_main_queue(), ^{
         [self updateLabels];
@@ -582,7 +585,7 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
 }
 
 - (void)rotateTapped {
-    [self setRotationQuarter:atomic_load(&gRotation) + 1];
+    [self setRotationQuarter:atomic_load(&gRotationOffset) + 1];
 }
 
 - (void)focusTapped {
@@ -1091,7 +1094,7 @@ static void H264OutputCallback(void *refCon, void *sourceFrameRefCon, OSStatus s
         @"outW": @(atomic_load(&gOutW)),
         @"outH": @(atomic_load(&gOutH)),
         @"res": @(atomic_load(&gResIndex)),
-        @"rot": @((atomic_load(&gRotation) & 3) * 90)
+        @"rot": @((atomic_load(&gRotationOffset) & 3) * 90)
     };
     NSError *err = nil;
     NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:&err];
@@ -1205,7 +1208,7 @@ static void H264OutputCallback(void *refCon, void *sourceFrameRefCon, OSStatus s
     CIImage *ci = [CIImage imageWithCVPixelBuffer:pb];
     CGFloat sw = ci.extent.size.width, sh = ci.extent.size.height;
     if (sw > 0 && sh > 0) {
-        int rot = atomic_load(&gRotation) & 3;
+        int rot = (atomic_load(&gAutoRotation) + atomic_load(&gRotationOffset)) & 3;
         CGAffineTransform t = CGAffineTransformIdentity;
         if (rot == 1) t = CGAffineTransformMake(0, 1, -1, 0, sh, 0);
         else if (rot == 2) t = CGAffineTransformMake(-1, 0, 0, -1, sw, sh);
