@@ -35,12 +35,10 @@ struct FormatDesc {
     int bits;
 };
 
+// RGB32 only: libdshowcapture (OBS) maps MEDIASUBTYPE_RGB24 to 4-byte XRGB.
 static const FormatDesc kFormats[] = {
-    {640, 480, &MEDIASUBTYPE_RGB24, 24},
     {640, 480, &MEDIASUBTYPE_RGB32, 32},
-    {1280, 720, &MEDIASUBTYPE_RGB24, 24},
     {1280, 720, &MEDIASUBTYPE_RGB32, 32},
-    {1920, 1080, &MEDIASUBTYPE_RGB24, 24},
     {1920, 1080, &MEDIASUBTYPE_RGB32, 32},
 };
 static const int kFormatCount = (int)(sizeof(kFormats) / sizeof(kFormats[0]));
