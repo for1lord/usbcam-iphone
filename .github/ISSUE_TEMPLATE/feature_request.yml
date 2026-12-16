@@ -1,0 +1,27 @@
+name: Предложение функции
+description: Идея улучшения или новая возможность
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Какую задачу решает
+      placeholder: "Опишите, что сейчас неудобно или чего не хватает."
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Предлагаемое решение
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Альтернативы
+      placeholder: "Какие ещё варианты рассматривались?"
+  - type: textarea
+    id: context
+    attributes:
+      label: Дополнительный контекст
+      placeholder: "Версия Windows/iOS, приложение, скриншоты."

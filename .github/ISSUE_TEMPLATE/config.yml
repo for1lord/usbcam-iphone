@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Вопросы и обсуждения
+    url: https://github.com/for1lord/usbcam-iphone/discussions
+    about: Задайте вопрос или поделитесь опытом использования.
+  - name: Безопасность
+    url: https://github.com/for1lord/usbcam-iphone/security/advisories/new
+    about: Сообщите об уязвимости приватно.

@@ -1,0 +1,82 @@
+name: Сообщение об ошибке
+description: Что-то работает не так
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Спасибо за сообщение. Заполните поля ниже, чтобы проблему можно было воспроизвести.
+  - type: input
+    id: version
+    attributes:
+      label: Версия USBCam
+      placeholder: "v1.2.6"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Версия Windows
+      placeholder: "Windows 10 22H2 x64 / Windows 11 24H2"
+    validations:
+      required: true
+  - type: input
+    id: iphone
+    attributes:
+      label: Модель и версия iOS
+      placeholder: "iPhone 11, iOS 18.7.1"
+    validations:
+      required: true
+  - type: dropdown
+    id: app
+    attributes:
+      label: Где воспроизводится проблема
+      options:
+        - OBS
+        - Zoom
+        - Discord
+        - Chrome
+        - Веб-панель /control
+        - USBCamPC.exe
+        - Приложение iPhone
+        - Другое
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Шаги воспроизведения
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Ожидаемое поведение
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Фактическое поведение
+      placeholder: "Опишите симптом, текст ошибки или приложите скриншот."
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Диагностика
+      description: Вывод http://127.0.0.1:17777/params, статус окна USBCamPC.exe, логи OBS при необходимости.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Проверено
+      options:
+        - label: Использую последнюю версию из Releases
+          required: true
+        - label: Приложение USBCam открыто на iPhone и не заблокировано
+          required: true
