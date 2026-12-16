@@ -197,6 +197,7 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
 @interface CamViewController ()
 - (void)handleEncodedSampleBuffer:(CMSampleBufferRef)sb;
 - (void)addStatsBytes:(long long)n;
+- (void)addStatsFrame;
 @end
 
 @implementation CamViewController
@@ -621,6 +622,21 @@ static void H264OutputCallback(void *refCon, void *sourceFrameRefCon, OSStatus s
     [self.statsLock lock];
     if (self.statsStart == 0) self.statsStart = now;
     self.statsBytes += n;
+    double dt = now - self.statsStart;
+    if (dt >= 0.5) {
+        atomic_store(&gKbps, (int)(self.statsBytes * 8.0 / 1000.0 / dt));
+        atomic_store(&gActualFPS, (int)lround(self.statsFrames / dt));
+        self.statsStart = now;
+        self.statsBytes = 0;
+        self.statsFrames = 0;
+    }
+    [self.statsLock unlock];
+}
+
+- (void)addStatsFrame {
+    double now = CACurrentMediaTime();
+    [self.statsLock lock];
+    if (self.statsStart == 0) self.statsStart = now;
     self.statsFrames += 1;
     double dt = now - self.statsStart;
     if (dt >= 0.5) {
@@ -1143,6 +1159,7 @@ static void H264OutputCallback(void *refCon, void *sourceFrameRefCon, OSStatus s
     if (outW <= 0 || outH <= 0) return;
     atomic_store(&gOutW, outW);
     atomic_store(&gOutH, outH);
+    bool produced = false;
 
     if (h264Clients > 0) {
         int bitrate = H264BitrateForQuality(atomic_load(&gJpegQuality));
@@ -1158,6 +1175,7 @@ static void H264OutputCallback(void *refCon, void *sourceFrameRefCon, OSStatus s
                 NSDictionary *props = force ? @{(id)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES} : nil;
                 OSStatus est = VTCompressionSessionEncodeFrame(self.h264Session, pix, pts, dur, (__bridge CFDictionaryRef)props, NULL, NULL);
                 CVPixelBufferRelease(pix);
+                if (est == noErr) produced = true;
                 if (est != noErr) {
                     VTCompressionSessionInvalidate(self.h264Session);
                     CFRelease(self.h264Session);
@@ -1171,28 +1189,32 @@ static void H264OutputCallback(void *refCon, void *sourceFrameRefCon, OSStatus s
 
     if (jpegClients > 0) {
         CGImageRef cg = [self.ciContext createCGImage:ci fromRect:ci.extent];
-        if (!cg) return;
-        UIImage *img = [UIImage imageWithCGImage:cg scale:1.0 orientation:UIImageOrientationUp];
-        CGImageRelease(cg);
-        double q = atomic_load(&gJpegQuality);
-        NSData *jpeg = [[NSData alloc] initWithData:UIImageJPEGRepresentation(img, q)];
-        if (!jpeg.length) return;
-        [self addStatsBytes:(long long)jpeg.length];
+        if (cg) {
+            UIImage *img = [UIImage imageWithCGImage:cg scale:1.0 orientation:UIImageOrientationUp];
+            CGImageRelease(cg);
+            double q = atomic_load(&gJpegQuality);
+            NSData *jpeg = [[NSData alloc] initWithData:UIImageJPEGRepresentation(img, q)];
+            if (jpeg.length) {
+                if (h264Clients == 0) [self addStatsBytes:(long long)jpeg.length];
 
-        NSString *part = [NSString stringWithFormat:@"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %lu\r\n\r\n", (unsigned long)jpeg.length];
-        NSMutableData *pkt = [[part dataUsingEncoding:NSASCIIStringEncoding] mutableCopy];
-        [pkt appendData:jpeg];
-        [pkt appendBytes:"\r\n" length:2];
+                NSString *part = [NSString stringWithFormat:@"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %lu\r\n\r\n", (unsigned long)jpeg.length];
+                NSMutableData *pkt = [[part dataUsingEncoding:NSASCIIStringEncoding] mutableCopy];
+                [pkt appendData:jpeg];
+                [pkt appendBytes:"\r\n" length:2];
 
-        [self.packetLock lock];
-        self.latestPacket = pkt;
-        BOOL schedule = !self.packetScheduled;
-        self.packetScheduled = YES;
-        [self.packetLock unlock];
-        if (schedule) {
-            dispatch_async(self.netQueue, ^{ [self drainLatestPacket]; });
+                [self.packetLock lock];
+                self.latestPacket = pkt;
+                BOOL schedule = !self.packetScheduled;
+                self.packetScheduled = YES;
+                [self.packetLock unlock];
+                if (schedule) {
+                    dispatch_async(self.netQueue, ^{ [self drainLatestPacket]; });
+                }
+                produced = true;
+            }
         }
     }
+    if (produced) [self addStatsFrame];
 }
 
 - (void)drainLatestPacket {
