@@ -875,7 +875,7 @@ static void H264OutputCallback(void *refCon, void *sourceFrameRefCon, OSStatus s
         if (d.width < (int)dw || d.height < (int)dh) continue;
         if (![self format:f supportsFPS:target]) continue;
         int mf = [self maxIntFPSForFormat:f];
-        if (!best || px < bestPx || (px == bestPx && mf < bestRate)) {
+        if (!best || px < bestPx || (px == bestPx && mf > bestRate)) {
             best = f; bestPx = px; bestRate = mf;
         }
     }
