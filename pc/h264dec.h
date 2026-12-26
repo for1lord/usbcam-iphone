@@ -65,9 +65,10 @@ public:
     int Width() const { return width; }
     int Height() const { return height; }
 
-    bool Init(const uint8_t *payload, size_t len, int hintW, int hintH) {
+    bool Init(const uint8_t *payload, size_t len, int hintW, int hintH, int hintFps = 30) {
         Close();
         if (!payload || len < 8 || hintW <= 0 || hintH <= 0 || hintW > 8192 || hintH > 8192) return false;
+        if (hintFps < 1 || hintFps > 240) hintFps = 30;
         std::vector<H264NalRange> nals;
         H264FindNals(payload, len, nals);
         std::vector<uint8_t> seq;
@@ -90,7 +91,7 @@ public:
         in->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
         in->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         MFSetAttributeSize(in, MF_MT_FRAME_SIZE, (UINT32)hintW, (UINT32)hintH);
-        MFSetAttributeRatio(in, MF_MT_FRAME_RATE, 30, 1);
+        MFSetAttributeRatio(in, MF_MT_FRAME_RATE, (UINT32)hintFps, 1);
         in->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER, seq.data(), (UINT32)seq.size());
         hr = mft->SetInputType(0, in, 0);
         in->Release();
@@ -296,6 +297,9 @@ private:
             }
             if (odb.pSample) {
                 if (ConvertNv12(odb.pSample)) {
+                    // Bound queued output so a slow consumer cannot grow latency without limit.
+                    // Keep room for the 6-frame IDR batch from the Media Foundation decoder.
+                    while (pending.size() >= 12) pending.pop_front();
                     pending.push_back({rgb, width, height});
                 }
                 odb.pSample->Release();

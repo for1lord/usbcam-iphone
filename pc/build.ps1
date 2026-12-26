@@ -10,7 +10,7 @@ $exe = Join-Path $OutDir "USBCamPC.exe"
 $dll = Join-Path $OutDir "USBCamVirtualCam.dll"
 
 & $Clang --target=x86_64-w64-windows-gnu -std=c++17 -O2 -mwindows -static -o $exe (Join-Path $PSScriptRoot "USBCamPC.cpp") `
-    -lws2_32 -lgdiplus -lshlwapi -lole32 -luser32 -lgdi32 -ladvapi32 -lshell32 `
+    -lws2_32 -lgdiplus -lshlwapi -lole32 -luser32 -lgdi32 -ladvapi32 -lshell32 -lbcrypt `
     -lmfplat -lmfuuid -lwmcodecdspuuid -lstrmiids -lmf
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

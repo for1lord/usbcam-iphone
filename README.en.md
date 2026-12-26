@@ -14,10 +14,13 @@ Turns an iPhone into a regular Windows webcam for Zoom, Discord, Chrome, OBS and
 - Hardware H.264 encoding on iPhone (VideoToolbox) and Media Foundation decoding on PC.
 - Up to 240 fps (depends on camera format), real FPS shown in the app and web panel.
 - Resolutions up to 4K, chosen from dropdowns on iPhone and in the web panel.
-- Front/back camera, zoom, ISO, shutter, autofocus, quality/bitrate.
+- Front/back camera, zoom, ISO, shutter, autofocus. JPEG quality and H.264 bitrate are configured separately.
+- Web panel preview uses a separate `/preview` stream (640×360, 10 fps) with minimal encoder load.
 - Auto-rotation for device orientation plus manual `0/90/180/270°` rotation offset for flat/horizontal positions (default `90°`).
 - Settings persist in `NSUserDefaults` on iPhone.
 - PC binaries need no third-party DLLs, only standard Windows libraries.
+- Tray icon, Windows autostart, diagnostics and single-instance guard in `USBCamPC.exe`.
+- Local web API protection: `Host`/`Origin` checks and a session cookie.
 - MJPEG fallback for older iPhone app builds.
 
 ## Requirements
@@ -45,16 +48,18 @@ Get the single release archive `USBCam-vX.Y.Z.zip` from [Releases](../../release
 3. Run `USBCamPC.exe`; install `USBCam.ipa` via Sideloadly if not installed yet.
 4. Select **"USB Cam (iPhone)"** in your app.
 5. Use **Open settings** in `USBCamPC.exe` or open `http://127.0.0.1:17777/control` to control the camera.
+6. **Autostart** toggles Windows startup; **Diagnostics** copies diagnostic info to the clipboard. Minimizing hides the window to the tray.
 
 ## Architecture
 
 - iPhone app listens on `127.0.0.1:7777`; the port is reachable only over USB through usbmuxd.
 - `USBCamPC.exe` connects to `127.0.0.1:27015` (usbmuxd), resolves `DeviceID` and port `7777`.
 - `GET /h264` streams H.264 Annex B in packets: 20-byte header (`magic "USH1"`, length, width, height, keyframe flag) + access unit. Every keyframe carries SPS/PPS.
-- `GET /stream` is MJPEG (web panel and legacy fallback).
-- `GET /params`, `GET /set?...`, `GET /control` expose parameters, control and the HTML panel.
-- Media Foundation H.264 decoder runs in low-latency mode. All decoder outputs are queued and delivered one per input, so IDR batches do not drop frames and output stays at 60 fps.
-- Portrait frames are scaled and letterboxed into the virtual camera's landscape RGB32 output (640×480, 1280×720, 1920×1080 at 60 fps).
+- `GET /preview` is the throttled web panel MJPEG stream (up to 640×360, 10 fps); `GET /stream` is the full-rate MJPEG fallback.
+- `GET /params`, `GET /set?...`, `GET /control` expose parameters, control and the HTML panel. The PC proxy accepts only `GET`, validates `Host`/`Origin`, rejects cross-site requests and requires the `usbcam_session` cookie issued by `/control`.
+- Media Foundation H.264 decoder runs in low-latency mode. All decoder outputs are queued (bounded to 12 frames) and delivered one per input, so IDR batches do not drop frames and output stays at 60 fps.
+- Capture, encoder callbacks and socket I/O are decoupled: each client has a queue drained on its own GCD worker. Slow or dead clients never block VideoToolbox.
+- Portrait frames are encoded at portrait resolution (720p → 720×1280, 1080p → 1080×1920, 4K → 2160×3840) and letterboxed into the selected virtual camera output (640×480, 1280×720, 1920×1080, 720×1280, 1080×1920, RGB32, 60 fps).
 
 ## Build
 
@@ -80,6 +85,15 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Clang "C:\path\to\llvm-min
 
 Output: `dist\USBCam.ipa` (arm64, unsigned). Install with Sideloadly.
 
+### Release package and CI
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\tools\check-version.ps1
+powershell -ExecutionPolicy Bypass -File .\tools\package.ps1 -Clang "C:\path\to\clang++.exe" -IosClang "C:\path\to\clang.exe" -Sdk "C:\path\to\iPhoneOS16.5.sdk"
+```
+
+`package.ps1` builds the exe, DLL and IPA, creates `dist\USBCam-vX.Y.Z.zip` and writes a `.sha256` next to it. CI in `.github/workflows/ci.yml` builds the PC binaries and runs the decoder test.
+
 ## Troubleshooting
 
 - **Camera not listed.** Start `USBCamPC.exe`, then restart the app or reopen the capture source. The filter is x64 only.
@@ -87,6 +101,7 @@ Output: `dist\USBCam.ipa` (arm64, unsigned). Install with Sideloadly.
 - **Low FPS or stutter.** Use the latest PC binaries; v1.2.6 fixed 5 dropped frames per keyframe. Check `fpsActual` in `/params`.
 - **Black frames.** Keep the iPhone app open and unlocked; `USBCamPC.exe` reconnects automatically.
 - **Windows does not see the iPhone.** Check the cable and Apple Mobile Device Service.
+- **`/params` or `/set` return 403.** Open `http://127.0.0.1:17777/control` in a browser to get the session cookie. Requests with a foreign `Host` or from other sites are rejected on purpose.
 
 ## Limitations
 
@@ -95,7 +110,8 @@ Output: `dist\USBCam.ipa` (arm64, unsigned). Install with Sideloadly.
 - Lightning USB 2.0 bandwidth limits high resolution/fps combinations.
 - Unsigned IPA requires re-signing with your Apple ID; signature lifetime depends on your account.
 - No Wi-Fi or Bluetooth transport.
-- Decoder queue adds about 5 frames of latency (~80 ms at 60 fps).
+- The decoder queue is bounded to 12 frames (up to ~200 ms at 60 fps) and normally holds about 5 frames. Old frames are dropped on overflow.
+- The session cookie lives until the browser closes; after restarting `USBCamPC.exe`, open `/control` again.
 
 ## Contributing and security
 

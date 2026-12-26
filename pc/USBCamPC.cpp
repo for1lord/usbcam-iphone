@@ -6,6 +6,7 @@
 #include <gdiplus.h>
 #include <shlwapi.h>
 #include <shellapi.h>
+#include <bcrypt.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -20,12 +21,19 @@
 
 static const int kDevicePort = 7777;
 static const int kProxyPort = 17777;
+static const UINT kTrayMsg = WM_APP + 1;
+static const UINT kTrayId = 1;
 
 static std::mutex g_statusMutex;
 static std::wstring g_status = L"Starting...";
 static HANDLE g_map = nullptr;
 static uint8_t *g_view = nullptr;
 static std::atomic<bool> g_quit(false);
+static std::atomic<bool> g_proxyOk(false);
+static std::atomic<int> g_activeProxyClients(0);
+static std::string g_sessionToken;
+static bool g_filterOk = false;
+static bool g_trayAdded = false;
 static ULONG_PTR g_gdiToken = 0;
 static HWND g_hwnd = nullptr;
 static HWND g_statusLabel = nullptr;
@@ -292,25 +300,26 @@ static uint32_t ReadLE32(const uint8_t *p) {
 
 static void StreamWorker() {
     std::vector<uint8_t> rgb;
+    int fpsEstimate = 60;
     while (!g_quit) {
         uint32_t id = 0;
         std::string serial;
         if (!UsbmuxGetDevice(id, serial)) {
             SharedClear();
             SetStatus(L"Waiting for iPhone...\nConnect USB and open USBCam on iPhone.");
-            Sleep(1000);
+            Sleep(500);
             continue;
         }
         SetStatus(L"Connecting to %hs...", serial.c_str());
         SOCKET s = UsbmuxConnect(id, kDevicePort);
         if (s == INVALID_SOCKET) {
             SetStatus(L"iPhone found. Open USBCam app on iPhone.");
-            Sleep(1200);
+            Sleep(400);
             continue;
         }
         // Request H.264 first. Older USBCam builds ignore the path and answer with MJPEG.
         std::string req = "GET /h264 HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nConnection: close\r\n\r\n";
-        if (!SendAll(s, req.data(), req.size())) { closesocket(s); Sleep(1000); continue; }
+        if (!SendAll(s, req.data(), req.size())) { closesocket(s); Sleep(300); continue; }
         std::string buf;
         size_t respEnd = std::string::npos;
         while (!g_quit) {
@@ -323,7 +332,7 @@ static void StreamWorker() {
             closesocket(s);
             SharedClear();
             SetStatus(L"iPhone stream closed. Reconnecting...");
-            Sleep(500);
+            Sleep(150);
             continue;
         }
         std::string respHdr = buf.substr(0, respEnd);
@@ -337,6 +346,7 @@ static void StreamWorker() {
             uint64_t now = NowMs();
             if (now - fpsStart >= 1000) {
                 int fps = (int)(fpsFrames * 1000 / (now - fpsStart));
+                if (fps >= 1 && fps <= 240) fpsEstimate = fps;
                 SetStatus(L"Live: %dx%d, %d fps (%ls)\nCamera: \"USB Cam (iPhone)\"\nSettings: http://127.0.0.1:%d/control", lastW, lastH, fps, mode, kProxyPort);
                 fpsStart = now;
                 fpsFrames = 0;
@@ -365,7 +375,7 @@ static void StreamWorker() {
                 const uint8_t *payload = (const uint8_t *)buf.data() + 20;
                 bool key = (flags & 1) != 0;
                 if (dec.IsOpen() && (pw != (uint32_t)dec.Width() || ph != (uint32_t)dec.Height())) dec.Close();
-                if (!dec.IsOpen() && key) dec.Init(payload, pktLen, (int)pw, (int)ph);
+                if (!dec.IsOpen() && key) dec.Init(payload, pktLen, (int)pw, (int)ph, fpsEstimate);
                 if (dec.IsOpen()) {
                     int outW = 0, outH = 0;
                     if (dec.Decode(payload, pktLen, (int64_t)NowMs(), rgb, outW, outH)) {
@@ -410,13 +420,92 @@ static void StreamWorker() {
         closesocket(s);
         SharedClear();
         SetStatus(L"iPhone stream closed. Reconnecting...");
-        Sleep(500);
+        Sleep(150);
     }
 }
 
 // ---- local HTTP proxy to device port 7777 ----
 
-static void ProxyClient(SOCKET c) {
+static std::string LowerAscii(std::string s) {
+    for (char &c : s) {
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    }
+    return s;
+}
+
+static std::string TrimAscii(const std::string &s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t')) a++;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r')) b--;
+    return s.substr(a, b - a);
+}
+
+static bool GetHeaderValue(const std::string &req, const char *name, std::string &out) {
+    size_t hdrEnd = req.find("\r\n\r\n");
+    size_t end = (hdrEnd == std::string::npos) ? req.size() : hdrEnd;
+    size_t pos = req.find("\r\n");
+    if (pos == std::string::npos) return false;
+    pos += 2;
+    size_t nlen = strlen(name);
+    while (pos < end) {
+        size_t lineEnd = req.find("\r\n", pos);
+        if (lineEnd == std::string::npos || lineEnd > end) lineEnd = end;
+        if (lineEnd - pos > nlen && req[pos + nlen] == ':' && _strnicmp(req.data() + pos, name, nlen) == 0) {
+            out = TrimAscii(req.substr(pos + nlen + 1, lineEnd - pos - nlen - 1));
+            return true;
+        }
+        pos = lineEnd + 2;
+    }
+    return false;
+}
+
+static bool IsAllowedHost(const std::string &req) {
+    std::string host;
+    if (!GetHeaderValue(req, "Host", host)) return false;
+    host = LowerAscii(host);
+    return host == "127.0.0.1:17777" || host == "localhost:17777" ||
+           host == "127.0.0.1" || host == "localhost";
+}
+
+static bool IsSameOriginRequest(const std::string &req) {
+    std::string origin;
+    if (GetHeaderValue(req, "Origin", origin)) {
+        origin = LowerAscii(origin);
+        if (origin != "http://127.0.0.1:17777" && origin != "http://localhost:17777") return false;
+    }
+    std::string site;
+    if (GetHeaderValue(req, "Sec-Fetch-Site", site)) {
+        if (LowerAscii(site) == "cross-site") return false;
+    }
+    return true;
+}
+
+static bool HasSessionCookie(const std::string &req) {
+    if (g_sessionToken.empty()) return false;
+    std::string cookies;
+    if (!GetHeaderValue(req, "Cookie", cookies)) return false;
+    std::string needle = "usbcam_session=" + g_sessionToken;
+    size_t pos = 0;
+    while ((pos = cookies.find(needle, pos)) != std::string::npos) {
+        bool startOk = (pos == 0 || cookies[pos - 1] == ' ' || cookies[pos - 1] == ';');
+        size_t end = pos + needle.size();
+        bool endOk = (end == cookies.size() || cookies[end] == ';');
+        if (startOk && endOk) return true;
+        pos = end;
+    }
+    return false;
+}
+
+static void SendHttpError(SOCKET c, const char *status, const char *body) {
+    char resp[512];
+    int n = snprintf(resp, sizeof(resp),
+        "HTTP/1.1 %s\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %zu\r\n"
+        "Cache-Control: no-store\r\nConnection: close\r\n\r\n%s",
+        status, strlen(body), body);
+    if (n > 0) send(c, resp, n, 0);
+}
+
+static void ProxyClientInner(SOCKET c) {
     DWORD tv = 3000;
     setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
     std::string req;
@@ -428,10 +517,36 @@ static void ProxyClient(SOCKET c) {
     }
     size_t sp1 = req.find(' ');
     size_t sp2 = (sp1 == std::string::npos) ? std::string::npos : req.find(' ', sp1 + 1);
+    std::string method = (sp1 == std::string::npos) ? std::string() : req.substr(0, sp1);
     std::string path = (sp1 != std::string::npos && sp2 != std::string::npos) ? req.substr(sp1 + 1, sp2 - sp1 - 1) : "/";
+    if (method != "GET" && method != "HEAD") {
+        SendHttpError(c, "405 Method Not Allowed", "Only GET is allowed");
+        closesocket(c);
+        return;
+    }
+    // Reject DNS-rebinding hosts and cross-origin browser requests.
+    if (!IsAllowedHost(req) || !IsSameOriginRequest(req)) {
+        SendHttpError(c, "403 Forbidden", "Forbidden origin");
+        closesocket(c);
+        return;
+    }
     if (path == "/") {
         const char *red = "HTTP/1.1 302 Found\r\nLocation: /control\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         send(c, red, (int)strlen(red), 0);
+        closesocket(c);
+        return;
+    }
+    bool isControl = path.compare(0, 8, "/control") == 0;
+    if (isControl && !HasSessionCookie(req)) {
+        // Local UI bootstrap: set a SameSite=Strict per-process cookie, then redirect to the same page.
+        std::string resp = "HTTP/1.1 302 Found\r\nLocation: /control\r\nSet-Cookie: usbcam_session=" + g_sessionToken +
+            "; Path=/; HttpOnly; SameSite=Strict\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        send(c, resp.data(), (int)resp.size(), 0);
+        closesocket(c);
+        return;
+    }
+    if (!HasSessionCookie(req)) {
+        SendHttpError(c, "403 Forbidden", "Open http://127.0.0.1:17777/control first");
         closesocket(c);
         return;
     }
@@ -440,8 +555,7 @@ static void ProxyClient(SOCKET c) {
     SOCKET dev = INVALID_SOCKET;
     if (UsbmuxGetDevice(id, serial)) dev = UsbmuxConnect(id, kDevicePort);
     if (dev == INVALID_SOCKET) {
-        const char *msg = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 21\r\nConnection: close\r\n\r\nOpen USBCam on iPhone";
-        send(c, msg, (int)strlen(msg), 0);
+        SendHttpError(c, "503 Service Unavailable", "Open USBCam on iPhone");
         closesocket(c);
         return;
     }
@@ -457,14 +571,17 @@ static void ProxyClient(SOCKET c) {
     setsockopt(dev, SOL_SOCKET, SO_RCVTIMEO, (const char *)&devTv, sizeof(devTv));
     setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char *)&devTv, sizeof(devTv));
     char buf[65536];
-    for (;;) {
+    while (!g_quit) {
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(c, &rfds);
         FD_SET(dev, &rfds);
-        timeval tv2 = {5, 0};
+        timeval tv2 = {1, 0};
         int sel = select(0, &rfds, nullptr, nullptr, &tv2);
-        if (sel <= 0) break;
+        if (sel <= 0) {
+            if (sel == 0) continue;
+            break;
+        }
         if (FD_ISSET(dev, &rfds)) {
             int n = recv(dev, buf, sizeof(buf), 0);
             if (n <= 0) break;
@@ -478,6 +595,12 @@ static void ProxyClient(SOCKET c) {
     }
     closesocket(dev);
     closesocket(c);
+}
+
+static void ProxyClient(SOCKET c) {
+    g_activeProxyClients++;
+    ProxyClientInner(c);
+    g_activeProxyClients--;
 }
 
 static void ProxyWorker() {
@@ -494,11 +617,19 @@ static void ProxyWorker() {
         closesocket(s);
         return;
     }
+    g_proxyOk = true;
     while (!g_quit) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(s, &rfds);
+        timeval tv = {0, 200000};
+        int sel = select(0, &rfds, nullptr, nullptr, &tv);
+        if (sel <= 0) continue;
         SOCKET c = accept(s, nullptr, nullptr);
         if (c == INVALID_SOCKET) { Sleep(50); continue; }
         std::thread(ProxyClient, c).detach();
     }
+    g_proxyOk = false;
     closesocket(s);
 }
 
@@ -521,7 +652,149 @@ static bool RegisterFilterDll() {
     return ok;
 }
 
-// ---- window ----
+// ---- window, tray, diagnostics, autostart ----
+
+static const wchar_t *kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static const wchar_t *kRunValue = L"USBCamPC";
+
+static bool IsAutostartEnabled() {
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_READ, &k) != ERROR_SUCCESS) return false;
+    wchar_t buf[MAX_PATH * 2 + 8];
+    DWORD sz = sizeof(buf);
+    LONG r = RegQueryValueExW(k, kRunValue, nullptr, nullptr, (LPBYTE)buf, &sz);
+    RegCloseKey(k);
+    if (r != ERROR_SUCCESS) return false;
+    buf[(sizeof(buf) / sizeof(buf[0])) - 1] = 0;
+    wchar_t exe[MAX_PATH];
+    DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return false;
+    std::wstring want = std::wstring(L"\"") + exe + L"\"";
+    return _wcsicmp(buf, want.c_str()) == 0;
+}
+
+static bool SetAutostart(bool on) {
+    HKEY k = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS) return false;
+    LONG r = ERROR_SUCCESS;
+    if (on) {
+        wchar_t exe[MAX_PATH];
+        DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        if (n == 0 || n >= MAX_PATH) { RegCloseKey(k); return false; }
+        std::wstring val = std::wstring(L"\"") + exe + L"\"";
+        r = RegSetValueExW(k, kRunValue, 0, REG_SZ, (const BYTE *)val.c_str(), (DWORD)((val.size() + 1) * sizeof(wchar_t)));
+    } else {
+        r = RegDeleteValueW(k, kRunValue);
+        if (r == ERROR_FILE_NOT_FOUND) r = ERROR_SUCCESS;
+    }
+    RegCloseKey(k);
+    return r == ERROR_SUCCESS;
+}
+
+static std::string MakeSessionToken() {
+    unsigned char bytes[16] = {0};
+    if (BCryptGenRandom(nullptr, bytes, (ULONG)sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+        LARGE_INTEGER q;
+        QueryPerformanceCounter(&q);
+        uint64_t v = (uint64_t)q.QuadPart ^ GetTickCount64() ^ (uintptr_t)&bytes;
+        memcpy(bytes, &v, sizeof(v));
+        memcpy(bytes + 8, &v, sizeof(v));
+    }
+    static const char hex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(sizeof(bytes) * 2);
+    for (unsigned char b : bytes) {
+        out.push_back(hex[b >> 4]);
+        out.push_back(hex[b & 15]);
+    }
+    return out;
+}
+
+static std::wstring BuildDiagnostics() {
+    wchar_t exe[MAX_PATH] = {0};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring dll = exe;
+    size_t slash = dll.find_last_of(L'\\');
+    if (slash != std::wstring::npos) dll = dll.substr(0, slash + 1);
+    dll += L"USBCamVirtualCam.dll";
+    std::wstring status;
+    {
+        std::lock_guard<std::mutex> lk(g_statusMutex);
+        status = g_status;
+    }
+    int sw = 0, sh = 0;
+    if (g_view) {
+        USBCamSharedHeader *h = (USBCamSharedHeader *)g_view;
+        sw = h->width;
+        sh = h->height;
+    }
+    wchar_t buf[2048];
+    _snwprintf(buf, 2047,
+        L"USBCam PC diagnostics\r\nVersion: 1.3.3\r\nStatus: %ls\r\nProxy 127.0.0.1:%d: %ls\r\n"
+        L"Filter registration: %ls\r\nAutostart: %ls\r\nShared frame: %dx%d\r\nExe: %ls\r\nDLL: %ls",
+        status.c_str(), kProxyPort, g_proxyOk ? L"OK" : L"FAILED",
+        g_filterOk ? L"OK" : L"FAILED", IsAutostartEnabled() ? L"on" : L"off",
+        sw, sh, exe, dll.c_str());
+    buf[2047] = 0;
+    return buf;
+}
+
+static void CopyToClipboard(HWND hwnd, const std::wstring &text) {
+    if (!OpenClipboard(hwnd)) return;
+    EmptyClipboard();
+    size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (mem) {
+        void *p = GlobalLock(mem);
+        if (p) {
+            memcpy(p, text.c_str(), bytes);
+            GlobalUnlock(mem);
+            if (!SetClipboardData(CF_UNICODETEXT, mem)) GlobalFree(mem);
+        } else {
+            GlobalFree(mem);
+        }
+    }
+    CloseClipboard();
+}
+
+static void AddTrayIcon() {
+    if (g_trayAdded) return;
+    NOTIFYICONDATAW nid;
+    memset(&nid, 0, sizeof(nid));
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_hwnd;
+    nid.uID = kTrayId;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = kTrayMsg;
+    nid.hIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512)); // IDI_APPLICATION
+    wcscpy(nid.szTip, L"USBCam PC");
+    if (Shell_NotifyIconW(NIM_ADD, &nid)) g_trayAdded = true;
+}
+
+static void RemoveTrayIcon() {
+    if (!g_trayAdded) return;
+    NOTIFYICONDATAW nid;
+    memset(&nid, 0, sizeof(nid));
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_hwnd;
+    nid.uID = kTrayId;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+    g_trayAdded = false;
+}
+
+static void ShowTrayMenu(HWND hwnd) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING, 1001, L"Open settings");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 1002, L"Exit");
+    POINT pt;
+    GetCursorPos(&pt);
+    SetForegroundWindow(hwnd);
+    TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, nullptr);
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+}
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
@@ -531,24 +804,61 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SendMessageW(g_statusLabel, WM_SETFONT, (WPARAM)g_font, TRUE);
             CreateWindowW(L"BUTTON", L"Open settings", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 14, 156, 130, 32, hwnd, (HMENU)1001, nullptr, nullptr);
             CreateWindowW(L"BUTTON", L"Exit", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 154, 156, 80, 32, hwnd, (HMENU)1002, nullptr, nullptr);
+            CreateWindowW(L"BUTTON", L"Autostart: off", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 14, 198, 140, 30, hwnd, (HMENU)1003, nullptr, nullptr);
+            CreateWindowW(L"BUTTON", L"Diagnostics", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 164, 198, 100, 30, hwnd, (HMENU)1004, nullptr, nullptr);
+            SetDlgItemTextW(hwnd, 1003, IsAutostartEnabled() ? L"Autostart: on" : L"Autostart: off");
             SetTimer(hwnd, 1, 500, nullptr);
             return 0;
         }
         case WM_TIMER: {
             if (g_statusLabel) {
-                std::lock_guard<std::mutex> lk(g_statusMutex);
-                SetWindowTextW(g_statusLabel, g_status.c_str());
+                std::wstring text;
+                {
+                    std::lock_guard<std::mutex> lk(g_statusMutex);
+                    text = g_status;
+                }
+                if (!g_proxyOk) text = L"WARNING: local control port 127.0.0.1:17777 is unavailable.\r\n" + text;
+                if (!g_filterOk) text = L"ERROR: USBCamVirtualCam.dll missing or registration failed.\r\n" + text;
+                SetWindowTextW(g_statusLabel, text.c_str());
             }
             return 0;
         }
-        case WM_COMMAND:
-            if (LOWORD(wp) == 1001) {
-                ShellExecuteW(nullptr, L"open", L"http://127.0.0.1:17777/control", nullptr, nullptr, SW_SHOWNORMAL);
-            } else if (LOWORD(wp) == 1002) {
-                DestroyWindow(hwnd);
+        case WM_SIZE:
+            if (wp == SIZE_MINIMIZED) {
+                ShowWindow(hwnd, SW_HIDE);
+                AddTrayIcon();
             }
             return 0;
+        case kTrayMsg:
+            if (lp == WM_LBUTTONUP || lp == WM_LBUTTONDBLCLK) {
+                RemoveTrayIcon();
+                ShowWindow(hwnd, SW_SHOW);
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            } else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
+                ShowTrayMenu(hwnd);
+            }
+            return 0;
+        case WM_COMMAND: {
+            int id = LOWORD(wp);
+            if (id == 1001) {
+                ShellExecuteW(nullptr, L"open", L"http://127.0.0.1:17777/control", nullptr, nullptr, SW_SHOWNORMAL);
+            } else if (id == 1002) {
+                DestroyWindow(hwnd);
+            } else if (id == 1003) {
+                bool enable = !IsAutostartEnabled();
+                if (SetAutostart(enable)) SetDlgItemTextW(hwnd, 1003, enable ? L"Autostart: on" : L"Autostart: off");
+                else MessageBoxW(hwnd, L"Failed to update the Windows autostart registry key.", L"USBCam PC", MB_ICONWARNING);
+            } else if (id == 1004) {
+                std::wstring diag = BuildDiagnostics();
+                CopyToClipboard(hwnd, diag);
+                std::wstring msg = L"Diagnostics copied to clipboard:\r\n\r\n" + diag;
+                MessageBoxW(hwnd, msg.c_str(), L"USBCam PC diagnostics", MB_ICONINFORMATION);
+            }
+            return 0;
+        }
         case WM_DESTROY:
+            RemoveTrayIcon();
             g_quit = true;
             KillTimer(hwnd, 1);
             if (g_font) DeleteObject(g_font);
@@ -559,6 +869,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
+    HANDLE single = CreateMutexW(nullptr, TRUE, L"Local\\USBCamPCSingleInstance");
+    if (single && GetLastError() == ERROR_ALREADY_EXISTS) {
+        MessageBoxW(nullptr, L"USBCam PC is already running. Check the notification area for its window.", L"USBCam PC", MB_ICONINFORMATION);
+        CloseHandle(single);
+        return 0;
+    }
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -566,11 +882,12 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     Gdiplus::GdiplusStartupInput gi;
     Gdiplus::GdiplusStartup(&g_gdiToken, &gi, nullptr);
 
+    g_sessionToken = MakeSessionToken();
     g_map = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, (DWORD)usbcam_map_size(), USBCAM_SHARED_NAME);
     if (g_map) g_view = (uint8_t *)MapViewOfFile(g_map, FILE_MAP_ALL_ACCESS, 0, 0, (SIZE_T)usbcam_map_size());
     if (g_view) memset(g_view, 0, sizeof(USBCamSharedHeader));
 
-    bool filterOk = RegisterFilterDll();
+    g_filterOk = RegisterFilterDll();
 
     WNDCLASSW wc;
     memset(&wc, 0, sizeof(wc));
@@ -581,14 +898,13 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     wc.lpszClassName = L"USBCamPCWindow";
     RegisterClassW(&wc);
     g_hwnd = CreateWindowW(L"USBCamPCWindow", L"USBCam PC", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, 460, 240, nullptr, nullptr, inst, nullptr);
-    if (!filterOk) SetStatus(L"ERROR: USBCamVirtualCam.dll missing or registration failed.\nKeep USBCamPC.exe and USBCamVirtualCam.dll in one folder.");
+        CW_USEDEFAULT, CW_USEDEFAULT, 460, 280, nullptr, nullptr, inst, nullptr);
     ShowWindow(g_hwnd, SW_SHOW);
     UpdateWindow(g_hwnd);
 
-    std::thread(StreamWorker).detach();
-    std::thread(ProxyWorker).detach();
-    // make proxy sure started before first click
+    std::thread streamThread(StreamWorker);
+    std::thread proxyThread(ProxyWorker);
+    // let the proxy bind before the first click on Open settings
     Sleep(150);
 
     MSG msg;
@@ -597,12 +913,15 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
         DispatchMessageW(&msg);
     }
     g_quit = true;
-    Sleep(200);
+    streamThread.join();
+    proxyThread.join();
+    for (int i = 0; i < 50 && g_activeProxyClients.load() > 0; i++) Sleep(100);
     if (g_view) UnmapViewOfFile(g_view);
     if (g_map) CloseHandle(g_map);
     Gdiplus::GdiplusShutdown(g_gdiToken);
     MFShutdown();
     CoUninitialize();
     WSACleanup();
+    if (single) CloseHandle(single);
     return 0;
 }

@@ -21,6 +21,7 @@ static const int kPort = 7777;
 static _Atomic double gJpegQuality = 0.5;   // 0.1 .. 1.0
 static _Atomic int gTargetFPS = 30;         // 1 .. 240, limited by current format
 static _Atomic int gMaxFPS = 30;            // max fps supported by active format
+static _Atomic int gCaptureRate = 0;        // fps currently configured on the capture device
 static _Atomic int gActualFPS = 0;
 static _Atomic int gOutW = 0, gOutH = 0;
 static _Atomic double gZoom = 1.0;
@@ -32,9 +33,10 @@ static _Atomic double gISOMin = 24.0, gISOMax = 3200.0;
 static _Atomic double gShutterMinMs = 0.1, gShutterMaxMs = 100.0;
 static _Atomic double gZoomMax = 5.0;
 static _Atomic int gKbps = 0;
-static _Atomic int gClientCount = 0;
-static _Atomic int gH264ClientCount = 0;
+static _Atomic int gH264Kbps = 8000;        // 500 .. 30000 kbps, independent from JPEG quality
 static _Atomic int gForceKeyframe = 0;
+static const double kPreviewFPS = 10.0;
+static const CGFloat kPreviewMaxW = 640.0, kPreviewMaxH = 360.0;
 static _Atomic int gResIndex = 0; // 0 Auto, 1..4 360p..1080p, 5 4K
 static _Atomic int gAutoRotation = 0;   // orientation-derived raw buffer rotation, 0..3 = 0/90/180/270
 static _Atomic int gRotationOffset = 0; // user rotation offset relative to upright, 0..3 = 0/90/180/270
@@ -57,6 +59,14 @@ static double clampd(double v, double lo, double hi) {
     return v;
 }
 
+// Legacy mapping: used when no explicit H.264 bitrate was saved yet.
+// Keeps the pre-1.3 effective bitrate (1..30 Mbps) instead of dropping to 8 Mbps.
+static int H264BitrateForQuality(double q) {
+    if (q < 0.1) q = 0.1;
+    if (q > 1.0) q = 1.0;
+    return (int)(1000000.0 + (q - 0.1) / 0.9 * 29000000.0);
+}
+
 static const char *kControlHTML =
 "<!doctype html><html><head><meta charset='utf-8'><title>USBCam</title>"
 "<meta name='viewport' content='width=device-width,initial-scale=1'>"
@@ -67,8 +77,9 @@ static const char *kControlHTML =
 ".row input[type=range]{flex:1}"
 "button,select{padding:6px 12px;border-radius:6px;border:0;background:#2a6df4;color:#fff;cursor:pointer}"
 "select{background:#222;color:#eee}</style></head><body>"
-"<img id='s' src='/stream'>"
+"<img id='s' src='/preview'>"
 "<div class='row'><label>Quality <span id='qv'></span></label><input id='q' type='range' min='10' max='100'></div>"
+"<div class='row'><label>Bitrate <span id='brv'></span></label><input id='bitrate' type='range' min='500' max='30000' step='100'></div>"
 "<div class='row'><label>FPS <span id='fpsv'></span></label><input id='fps' type='range' min='1' max='240'></div>"
 "<div class='row'><label>Zoom <span id='zv'></span></label><input id='zoom' type='range' min='1' max='5' step='0.1'></div>"
 "<div class='row'><label>Resolution</label><select id='res'></select></div>"
@@ -79,13 +90,13 @@ static const char *kControlHTML =
 "<label style='width:auto'><input id='manual' type='checkbox'> Manual exposure</label>"
 "<span id='kbps'></span></div>"
 "<script>"
-"function $(id){return document.getElementById(id)}var P={};"
+"function $(id){return document.getElementById(id)}var P={},timers={};"
 "var RES=['Auto','360p','480p','720p','1080p','4K'];"
 "RES.forEach(function(n,i){var o=document.createElement('option');o.value=i;o.textContent=n;$('res').appendChild(o)});"
 "function fpsText(p){return p.fps+(p.fpsActual?' ('+p.fpsActual+' real)':'')+' fps'}"
-"function pad(n){return n}"
 "function refresh(){return fetch('/params').then(function(r){return r.json()}).then(function(p){P=p;"
 "$('q').value=p.q;$('qv').textContent=p.q+'%';"
+"$('bitrate').value=p.bitrate;$('brv').textContent=p.bitrate+' kbps';"
 "$('fps').max=p.maxFps;$('fps').value=p.fps;$('fpsv').textContent=fpsText(p);"
 "$('zoom').max=p.maxZoom;$('zoom').value=p.zoom;$('zv').textContent=Number(p.zoom).toFixed(1)+'x';"
 "$('res').value=p.res||0;$('rot').value=p.rot||0;"
@@ -95,18 +106,27 @@ static const char *kControlHTML =
 "$('manual').checked=!!p.manual;$('cam').textContent='Camera: '+(p.cam==2?'front':'back');"
 "$('kbps').textContent=p.kbps+' kbps'+(p.outW?' | '+p.outW+'x'+p.outH:'');"
 "$('iso').disabled=$('ms').disabled=!p.manual;});}"
-"function set(q){return fetch('/set?'+q).then(refresh)}"
-"$('q').oninput=function(){$('qv').textContent=this.value+'%';set('q='+this.value)};"
-"$('fps').oninput=function(){$('fpsv').textContent=this.value+' fps';set('fps='+this.value)};"
-"$('zoom').oninput=function(){$('zv').textContent=Number(this.value).toFixed(1)+'x';set('zoom='+this.value)};"
-"$('iso').oninput=function(){$('isov').textContent=this.value;set('iso='+this.value)};"
-"$('ms').oninput=function(){$('msv').textContent=Number(this.value).toFixed(1);set('ms='+this.value)};"
-"$('manual').onchange=function(){set('manual='+(this.checked?1:0))};"
-"$('cam').onclick=function(){set('cam='+(P.cam==2?'back':'front'))};"
-"$('res').onchange=function(){set('res='+this.value)};"
-"$('rot').onchange=function(){set('rot='+this.value)};"
-"$('focus').onclick=function(){set('focus=1')};"
-"refresh();setInterval(function(){fetch('/params').then(function(r){return r.json()}).then(function(p){$('kbps').textContent=p.kbps+' kbps'+(p.outW?' | '+p.outW+'x'+p.outH:'');$('fpsv').textContent=fpsText(p)})},1000);"
+"function sendSet(q){return fetch('/set?'+q).then(refresh)}"
+"function debounced(k,v){clearTimeout(timers[k]);timers[k]=setTimeout(function(){timers[k]=null;sendSet(k+'='+v)},150)}"
+"function flush(k,v){if(timers[k]){clearTimeout(timers[k]);timers[k]=null}sendSet(k+'='+v)}"
+"$('q').oninput=function(){$('qv').textContent=this.value+'%';debounced('q',this.value)};"
+"$('q').onchange=function(){flush('q',this.value)};"
+"$('bitrate').oninput=function(){$('brv').textContent=this.value+' kbps';debounced('bitrate',this.value)};"
+"$('bitrate').onchange=function(){flush('bitrate',this.value)};"
+"$('fps').oninput=function(){$('fpsv').textContent=this.value+' fps';debounced('fps',this.value)};"
+"$('fps').onchange=function(){flush('fps',this.value)};"
+"$('zoom').oninput=function(){$('zv').textContent=Number(this.value).toFixed(1)+'x';debounced('zoom',this.value)};"
+"$('zoom').onchange=function(){flush('zoom',this.value)};"
+"$('iso').oninput=function(){$('isov').textContent=this.value;debounced('iso',this.value)};"
+"$('iso').onchange=function(){flush('iso',this.value)};"
+"$('ms').oninput=function(){$('msv').textContent=Number(this.value).toFixed(1);debounced('ms',this.value)};"
+"$('ms').onchange=function(){flush('ms',this.value)};"
+"$('manual').onchange=function(){sendSet('manual='+(this.checked?1:0))};"
+"$('cam').onclick=function(){sendSet('cam='+(P.cam==2?'back':'front'))};"
+"$('res').onchange=function(){sendSet('res='+this.value)};"
+"$('rot').onchange=function(){sendSet('rot='+this.value)};"
+"$('focus').onclick=function(){sendSet('focus=1')};"
+"refresh();setInterval(function(){fetch('/params').then(function(r){return r.json()}).then(function(p){P.kbps=p.kbps;P.fpsActual=p.fpsActual;P.outW=p.outW;P.outH=p.outH;$('kbps').textContent=p.kbps+' kbps'+(p.outW?' | '+p.outW+'x'+p.outH:'');if(!timers.fps)$('fpsv').textContent=fpsText(p)})},1000);"
 "</script></body></html>";
 
 static int send_all(int fd, const void *buf, size_t len) {
@@ -151,7 +171,122 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
     return 0;
 }
 
-@interface CamViewController : UIViewController <AVCaptureVideoDataOutputSampleBufferDelegate>
+@class StreamClient;
+
+@protocol StreamClientDelegate <NSObject>
+- (void)clientDied:(StreamClient *)client;
+@end
+
+typedef NS_ENUM(NSInteger, StreamClientMode) {
+    StreamClientModePreview = 0, // latest frame only, throttled preview
+    StreamClientModeMjpeg = 1,   // latest frame only, full-rate fallback
+    StreamClientModeH264 = 2     // ordered bounded queue, never drop P-frames
+};
+
+// Sends packets on its own GCD worker. Capture/encoder callbacks never block on a socket.
+@interface StreamClient : NSObject
+@property (nonatomic, assign, readonly) int fd;
+@property (nonatomic, assign, readonly) StreamClientMode mode;
+@property (nonatomic, weak) id<StreamClientDelegate> delegate;
+- (instancetype)initWithFD:(int)fd mode:(StreamClientMode)mode delegate:(id<StreamClientDelegate>)delegate;
+- (BOOL)isDead;
+- (void)enqueue:(NSData *)packet;
+@end
+
+@implementation StreamClient {
+    NSLock *_lock;
+    NSMutableArray<NSData *> *_queue;
+    BOOL _scheduled;
+    BOOL _dead;
+}
+
+- (instancetype)initWithFD:(int)fd mode:(StreamClientMode)mode delegate:(id<StreamClientDelegate>)delegate {
+    self = [super init];
+    if (self) {
+        _fd = fd;
+        _mode = mode;
+        _delegate = delegate;
+        _lock = [[NSLock alloc] init];
+        _queue = [NSMutableArray array];
+    }
+    return self;
+}
+
+- (BOOL)isDead {
+    [_lock lock];
+    BOOL dead = _dead;
+    [_lock unlock];
+    return dead;
+}
+
+- (void)enqueue:(NSData *)packet {
+    BOOL schedule = NO;
+    [_lock lock];
+    if (!_dead) {
+        if (_mode != StreamClientModeH264) {
+            [_queue removeAllObjects];
+            [_queue addObject:packet];
+        } else if (_queue.count >= 12) {
+            // More than ~0.2 s of H.264 backlog: drop the client so PC reconnects and resyncs on IDR.
+            // Bounds worst-case latency; normal operation keeps only 1-3 packets queued.
+            _dead = YES;
+            [_queue removeAllObjects];
+        } else {
+            [_queue addObject:packet];
+        }
+    }
+    if (!_scheduled) {
+        _scheduled = YES;
+        schedule = YES;
+    }
+    [_lock unlock];
+    if (schedule) {
+        __weak StreamClient *weakSelf = self;
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+            [weakSelf drain];
+        });
+    }
+}
+
+- (void)drain {
+    for (;;) {
+        NSData *pkt = nil;
+        int closeFd = -1;
+        [_lock lock];
+        if (_dead) {
+            [_queue removeAllObjects];
+            _scheduled = NO;
+            closeFd = _fd;
+            _fd = -1;
+            [_lock unlock];
+            if (closeFd >= 0) {
+                close(closeFd);
+                id<StreamClientDelegate> d = self.delegate;
+                if (d) [d clientDied:self];
+            }
+            return;
+        }
+        if (_queue.count == 0) {
+            _scheduled = NO;
+            [_lock unlock];
+            return;
+        }
+        pkt = _queue[0];
+        [_queue removeObjectAtIndex:0];
+        int fd = _fd;
+        [_lock unlock];
+        if (send_all(fd, pkt.bytes, pkt.length) < 0) {
+            [_lock lock];
+            _dead = YES;
+            [_queue removeAllObjects];
+            [_lock unlock];
+        }
+    }
+}
+
+@end
+
+@interface CamViewController : UIViewController <AVCaptureVideoDataOutputSampleBufferDelegate, StreamClientDelegate>
 @property (nonatomic, strong) AVCaptureSession *session;
 @property (nonatomic, strong) AVCaptureVideoPreviewLayer *preview;
 @property (nonatomic, strong) AVCaptureVideoDataOutput *output;
@@ -159,22 +294,20 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
 @property (nonatomic, strong) AVCaptureDevice *videoDevice;
 @property (nonatomic, strong) CIContext *ciContext;
 @property (nonatomic, strong) dispatch_queue_t capQueue;
-@property (nonatomic, strong) dispatch_queue_t netQueue;
 @property (nonatomic, strong) dispatch_queue_t sessionQueue;
-@property (nonatomic, strong) NSMutableArray<NSNumber *> *clients;
+@property (nonatomic, strong) NSLock *clientsLock;
+@property (nonatomic, strong) NSMutableArray<StreamClient *> *h264Clients;
+@property (nonatomic, strong) NSMutableArray<StreamClient *> *jpegClients;
+@property (nonatomic, strong) NSMutableArray<StreamClient *> *previewClients;
+@property (nonatomic, assign) double lastPreviewTime;
 @property (nonatomic, assign) int listenFD;
 @property (nonatomic, assign) double nextSendPts;
 @property (nonatomic, assign) double lastPts;
 @property (nonatomic, assign) int pacingFps;
-@property (nonatomic, strong) NSData *latestPacket;
-@property (nonatomic, strong) NSLock *packetLock;
-@property (nonatomic, assign) BOOL packetScheduled;
 @property (nonatomic, assign) VTCompressionSessionRef h264Session;
 @property (nonatomic, assign) int h264W;
 @property (nonatomic, assign) int h264H;
 @property (nonatomic, assign) int h264Bitrate;
-@property (nonatomic, strong) NSMutableArray<NSNumber *> *h264Clients;
-@property (nonatomic, strong) NSLock *h264Lock;
 @property (nonatomic, strong) NSLock *statsLock;
 @property (nonatomic, assign) double statsStart;
 @property (nonatomic, assign) long long statsBytes;
@@ -183,6 +316,7 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UIView *panel;
 @property (nonatomic, strong) UISlider *qualitySlider;
+@property (nonatomic, strong) UISlider *bitrateSlider;
 @property (nonatomic, strong) UISlider *fpsSlider;
 @property (nonatomic, strong) UISlider *zoomSlider;
 @property (nonatomic, strong) UISlider *isoSlider;
@@ -191,6 +325,7 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
 @property (nonatomic, strong) UIButton *settingsButton;
 @property (nonatomic, strong) UILabel *resolutionLabel;
 @property (nonatomic, strong) UILabel *qualityLabel;
+@property (nonatomic, strong) UILabel *bitrateLabel;
 @property (nonatomic, strong) UILabel *fpsLabel;
 @property (nonatomic, strong) UILabel *zoomLabel;
 @property (nonatomic, strong) UILabel *isoLabel;
@@ -212,6 +347,7 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
 - (void)loadSettings {
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     double q = [d objectForKey:@"q"] ? [d doubleForKey:@"q"] : 0.5;
+    int bitrate = [d objectForKey:@"h264Bitrate"] ? [d integerForKey:@"h264Bitrate"] : (int)(lround(H264BitrateForQuality(q) / 100.0) * 100);
     int fps = [d objectForKey:@"fps"] ? [d integerForKey:@"fps"] : 30;
     double zoom = [d objectForKey:@"zoom"] ? [d doubleForKey:@"zoom"] : 1.0;
     int cam = [d objectForKey:@"cam"] ? [d integerForKey:@"cam"] : 1;
@@ -227,6 +363,7 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
     atomic_store(&gAutoRotation, ((autoRot % 4) + 4) % 4);
     atomic_store(&gRotationOffset, ((rotOffset % 4) + 4) % 4);
     atomic_store(&gJpegQuality, clampd(q, 0.1, 1.0));
+    atomic_store(&gH264Kbps, (int)clampd(bitrate, 500, 30000));
     atomic_store(&gTargetFPS, (int)clampd(fps, 1, 240));
     atomic_store(&gZoom, zoom < 1.0 ? 1.0 : zoom);
     atomic_store(&gCameraPos, cam == 2 ? 2 : 1);
@@ -238,6 +375,7 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
 - (void)persistSettings {
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     [d setDouble:atomic_load(&gJpegQuality) forKey:@"q"];
+    [d setInteger:atomic_load(&gH264Kbps) forKey:@"h264Bitrate"];
     [d setInteger:atomic_load(&gTargetFPS) forKey:@"fps"];
     [d setDouble:atomic_load(&gZoom) forKey:@"zoom"];
     [d setInteger:atomic_load(&gCameraPos) forKey:@"cam"];
@@ -271,17 +409,17 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(deviceOrientationChanged:) name:UIDeviceOrientationDidChangeNotification object:nil];
     [self updateDeviceOrientation];
 
-    self.clients = [NSMutableArray array];
+    self.clientsLock = [[NSLock alloc] init];
     self.h264Clients = [NSMutableArray array];
-    self.h264Lock = [[NSLock alloc] init];
+    self.jpegClients = [NSMutableArray array];
+    self.previewClients = [NSMutableArray array];
+    self.lastPreviewTime = 0;
     self.statsLock = [[NSLock alloc] init];
     self.colorSpace = CGColorSpaceCreateDeviceRGB();
     self.listenFD = -1;
     self.capQueue = dispatch_queue_create("usbcam.capture", DISPATCH_QUEUE_SERIAL);
-    self.netQueue = dispatch_queue_create("usbcam.net", DISPATCH_QUEUE_SERIAL);
     self.sessionQueue = dispatch_queue_create("usbcam.session", DISPATCH_QUEUE_SERIAL);
     self.ciContext = [CIContext contextWithOptions:nil];
-    self.packetLock = [[NSLock alloc] init];
 
     self.session = [[AVCaptureSession alloc] init];
     self.session.sessionPreset = AVCaptureSessionPreset640x480;
@@ -303,6 +441,7 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
     [self.view addSubview:self.panel];
 
     self.qualityLabel = [self makeLabel];
+    self.bitrateLabel = [self makeLabel];
     self.fpsLabel = [self makeLabel];
     self.zoomLabel = [self makeLabel];
     self.resolutionLabel = [self makeLabel];
@@ -310,6 +449,7 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
     self.isoLabel = [self makeLabel];
     self.shutterLabel = [self makeLabel];
     self.qualitySlider = [self makeSliderWithAction:@selector(qualityChanged:)];
+    self.bitrateSlider = [self makeSliderWithAction:@selector(bitrateChanged:)];
     self.fpsSlider = [self makeSliderWithAction:@selector(fpsChanged:)];
     self.zoomSlider = [self makeSliderWithAction:@selector(zoomChanged:)];
     self.isoSlider = [self makeSliderWithAction:@selector(isoChanged:)];
@@ -322,6 +462,7 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
     self.resolutionButton.showsMenuAsPrimaryAction = YES;
 
     self.qualitySlider.minimumValue = 10; self.qualitySlider.maximumValue = 100; self.qualitySlider.value = (float)(atomic_load(&gJpegQuality) * 100.0);
+    self.bitrateSlider.minimumValue = 500; self.bitrateSlider.maximumValue = 30000; self.bitrateSlider.value = (float)atomic_load(&gH264Kbps);
     self.fpsSlider.minimumValue = 1; self.fpsSlider.maximumValue = 240; self.fpsSlider.value = (float)atomic_load(&gTargetFPS);
     self.zoomSlider.minimumValue = 1; self.zoomSlider.maximumValue = 5; self.zoomSlider.value = (float)atomic_load(&gZoom);
     self.isoSlider.minimumValue = 24; self.isoSlider.maximumValue = 3200; self.isoSlider.value = (float)atomic_load(&gISO);
@@ -351,7 +492,7 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
     self.manualSwitch.on = atomic_load(&gManualExposure) != 0;
     [self.manualSwitch addTarget:self action:@selector(manualChanged:) forControlEvents:UIControlEventValueChanged];
 
-    for (UIView *v in @[self.qualityLabel, self.qualitySlider, self.fpsLabel, self.fpsSlider, self.zoomLabel, self.zoomSlider, self.resolutionLabel, self.resolutionButton, self.isoLabel, self.isoSlider, self.shutterLabel, self.shutterSlider, self.cameraButton, self.focusButton, self.rotateButton, self.manualSwitch]) {
+    for (UIView *v in @[self.qualityLabel, self.qualitySlider, self.bitrateLabel, self.bitrateSlider, self.fpsLabel, self.fpsSlider, self.zoomLabel, self.zoomSlider, self.resolutionLabel, self.resolutionButton, self.isoLabel, self.isoSlider, self.shutterLabel, self.shutterSlider, self.cameraButton, self.focusButton, self.rotateButton, self.manualSwitch]) {
         [self.panel addSubview:v];
     }
 
@@ -408,15 +549,15 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
     const CGFloat rowH = 40;
     const CGFloat top = 112;
     const CGFloat labelW = 118;
-    NSArray *labels = @[self.qualityLabel, self.fpsLabel, self.zoomLabel, self.resolutionLabel, self.isoLabel, self.shutterLabel];
-    NSArray *sliders = @[self.qualitySlider, self.fpsSlider, self.zoomSlider, self.resolutionButton, self.isoSlider, self.shutterSlider];
+    NSArray *labels = @[self.qualityLabel, self.bitrateLabel, self.fpsLabel, self.zoomLabel, self.resolutionLabel, self.isoLabel, self.shutterLabel];
+    NSArray *sliders = @[self.qualitySlider, self.bitrateSlider, self.fpsSlider, self.zoomSlider, self.resolutionButton, self.isoSlider, self.shutterSlider];
     for (NSUInteger i = 0; i < labels.count; i++) {
         UILabel *l = labels[i];
         UIView *s = sliders[i];
         l.frame = CGRectMake(10, top + i * rowH + 7, labelW, 24);
         s.frame = CGRectMake(labelW + 18, top + i * rowH, w - labelW - 30, 34);
     }
-    CGFloat by = top + 6 * rowH + 10;
+    CGFloat by = top + 7 * rowH + 10;
     self.cameraButton.frame = CGRectMake(12, by, 118, 36);
     self.focusButton.frame = CGRectMake(136, by, 100, 36);
     self.manualSwitch.frame = CGRectMake(w - 64, by + 2, 51, 31);
@@ -425,6 +566,7 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
 
 - (void)updateLabels {
     self.qualityLabel.text = [NSString stringWithFormat:@"Quality %d%%", (int)lroundf(self.qualitySlider.value)];
+    self.bitrateLabel.text = [NSString stringWithFormat:@"Bitrate %d kbps", (int)lroundf(self.bitrateSlider.value / 100.0f) * 100];
     int actual = atomic_load(&gActualFPS);
     self.fpsLabel.text = actual > 0 ? [NSString stringWithFormat:@"FPS %d (%d real)", (int)lroundf(self.fpsSlider.value), actual] : [NSString stringWithFormat:@"FPS %d", (int)lroundf(self.fpsSlider.value)];
     self.zoomLabel.text = [NSString stringWithFormat:@"Zoom %.1fx", self.zoomSlider.value];
@@ -456,6 +598,7 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
 - (void)pushUIFromState {
     dispatch_async(dispatch_get_main_queue(), ^{
         self.qualitySlider.value = (float)(atomic_load(&gJpegQuality) * 100.0);
+        self.bitrateSlider.value = (float)atomic_load(&gH264Kbps);
         self.fpsSlider.value = (float)atomic_load(&gTargetFPS);
         self.zoomSlider.value = (float)atomic_load(&gZoom);
         self.isoSlider.value = (float)atomic_load(&gISO);
@@ -487,6 +630,16 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
     [self persistSettings];
     dispatch_async(dispatch_get_main_queue(), ^{
         self.qualitySlider.value = (float)pct;
+        [self updateLabels];
+    });
+}
+
+- (void)setBitrateKbps:(int)kbps {
+    kbps = (int)clampd(kbps, 500, 30000);
+    atomic_store(&gH264Kbps, kbps);
+    [self persistSettings];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.bitrateSlider.value = (float)kbps;
         [self updateLabels];
     });
 }
@@ -576,6 +729,7 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
 }
 
 - (void)qualityChanged:(UISlider *)s { [self setQualityPct:(int)lroundf(s.value)]; }
+- (void)bitrateChanged:(UISlider *)s { [self setBitrateKbps:(int)lroundf(s.value / 100.0f) * 100]; }
 - (void)fpsChanged:(UISlider *)s { [self setFPSValue:(int)lroundf(s.value)]; }
 - (void)zoomChanged:(UISlider *)s { [self setZoomValue:s.value]; }
 - (void)isoChanged:(UISlider *)s { [self setManualExposure:YES iso:s.value ms:atomic_load(&gShutterMs)]; }
@@ -610,12 +764,6 @@ static int query_get(const char *path, const char *key, char *out, size_t outsz)
 }
 
 // ---- H.264 hardware encoder (VideoToolbox) ----
-
-static int H264BitrateForQuality(double q) {
-    if (q < 0.1) q = 0.1;
-    if (q > 1.0) q = 1.0;
-    return (int)(1000000.0 + (q - 0.1) / 0.9 * 29000000.0);
-}
 
 static void H264OutputCallback(void *refCon, void *sourceFrameRefCon, OSStatus status, VTEncodeInfoFlags infoFlags, CMSampleBufferRef sampleBuffer) {
     if (status != noErr || !sampleBuffer) return;
@@ -707,7 +855,10 @@ static void H264OutputCallback(void *refCon, void *sourceFrameRefCon, OSStatus s
 }
 
 - (void)handleEncodedSampleBuffer:(CMSampleBufferRef)sb {
-    if (atomic_load(&gH264ClientCount) == 0) return;
+    [self.clientsLock lock];
+    NSArray<StreamClient *> *clients = [self.h264Clients copy];
+    [self.clientsLock unlock];
+    if (clients.count == 0) return;
     CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sb);
     if (!fmt) return;
     BOOL key = YES;
@@ -770,22 +921,9 @@ static void H264OutputCallback(void *refCon, void *sourceFrameRefCon, OSStatus s
     [packet appendBytes:&hdr length:sizeof(hdr)];
     [packet appendData:annexb];
     [self addStatsBytes:(long long)annexb.length];
-    [self.h264Lock lock];
-    if (self.h264Clients.count > 0) {
-        NSMutableIndexSet *dead = [NSMutableIndexSet indexSet];
-        for (NSUInteger i = 0; i < self.h264Clients.count; i++) {
-            int c = [self.h264Clients[i] intValue];
-            if (send_all(c, packet.bytes, packet.length) < 0) {
-                close(c);
-                [dead addIndex:i];
-            }
-        }
-        if (dead.count > 0) {
-            [self.h264Clients removeObjectsAtIndexes:dead];
-            atomic_fetch_sub(&gH264ClientCount, (int)dead.count);
-        }
+    for (StreamClient *client in clients) {
+        [client enqueue:packet];
     }
-    [self.h264Lock unlock];
 }
 
 // ---- Camera session ----
@@ -966,6 +1104,7 @@ static void H264OutputCallback(void *refCon, void *sourceFrameRefCon, OSStatus s
     dev.activeVideoMinFrameDuration = dur;
     dev.activeVideoMaxFrameDuration = dur;
     [dev unlockForConfiguration];
+    atomic_store(&gCaptureRate, rate);
     return changed;
 }
 
@@ -1079,6 +1218,7 @@ static void H264OutputCallback(void *refCon, void *sourceFrameRefCon, OSStatus s
 - (void)respondParams:(int)c {
     NSDictionary *d = @{
         @"q": @((int)lround(atomic_load(&gJpegQuality) * 100.0)),
+        @"bitrate": @(atomic_load(&gH264Kbps)),
         @"fps": @(atomic_load(&gTargetFPS)),
         @"maxFps": @(atomic_load(&gMaxFPS)),
         @"zoom": @(atomic_load(&gZoom)),
@@ -1102,6 +1242,37 @@ static void H264OutputCallback(void *refCon, void *sourceFrameRefCon, OSStatus s
     NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:&err];
     if (!json) { respond_text(c, "500 Internal Server Error", "json error"); return; }
     respond_raw(c, "application/json", "200 OK", json.bytes, json.length);
+}
+
+- (void)registerClient:(int)c mode:(StreamClientMode)mode {
+    StreamClient *client = [[StreamClient alloc] initWithFD:c mode:mode delegate:self];
+    [self.clientsLock lock];
+    if (mode == StreamClientModeH264) [self.h264Clients addObject:client];
+    else if (mode == StreamClientModePreview) [self.previewClients addObject:client];
+    else [self.jpegClients addObject:client];
+    [self.clientsLock unlock];
+}
+
+- (void)clientDied:(StreamClient *)client {
+    [self.clientsLock lock];
+    [self.h264Clients removeObjectIdenticalTo:client];
+    [self.jpegClients removeObjectIdenticalTo:client];
+    [self.previewClients removeObjectIdenticalTo:client];
+    [self.clientsLock unlock];
+}
+
+- (NSData *)mjpegPacketForImage:(CIImage *)image quality:(double)q {
+    CGImageRef cg = [self.ciContext createCGImage:image fromRect:image.extent];
+    if (!cg) return nil;
+    UIImage *img = [UIImage imageWithCGImage:cg scale:1.0 orientation:UIImageOrientationUp];
+    CGImageRelease(cg);
+    NSData *jpeg = [[NSData alloc] initWithData:UIImageJPEGRepresentation(img, q)];
+    if (jpeg.length == 0) return nil;
+    NSString *part = [NSString stringWithFormat:@"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %lu\r\n\r\n", (unsigned long)jpeg.length];
+    NSMutableData *pkt = [[part dataUsingEncoding:NSASCIIStringEncoding] mutableCopy];
+    [pkt appendData:jpeg];
+    [pkt appendBytes:"\r\n" length:2];
+    return pkt;
 }
 
 - (void)handleConnection:(int)c {
@@ -1135,6 +1306,7 @@ static void H264OutputCallback(void *refCon, void *sourceFrameRefCon, OSStatus s
             [self setCameraPosition:pos];
         }
         if (query_get(path, "q", val, sizeof(val))) [self setQualityPct:atoi(val)];
+        if (query_get(path, "bitrate", val, sizeof(val))) [self setBitrateKbps:atoi(val)];
         if (query_get(path, "fps", val, sizeof(val))) [self setFPSValue:atoi(val)];
         if (query_get(path, "zoom", val, sizeof(val))) [self setZoomValue:atof(val)];
         if (query_get(path, "res", val, sizeof(val))) [self setResolutionIndex:atoi(val)];
@@ -1165,26 +1337,36 @@ static void H264OutputCallback(void *refCon, void *sourceFrameRefCon, OSStatus s
     if (strncmp(path, "/h264", 5) == 0) {
         const char *hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/x-usbcam-h264\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
         if (send_all(c, hdr, strlen(hdr)) < 0) { close(c); return; }
-        [self.h264Lock lock];
-        [self.h264Clients addObject:@(c)];
-        atomic_fetch_add(&gH264ClientCount, 1);
-        [self.h264Lock unlock];
+        [self registerClient:c mode:StreamClientModeH264];
         atomic_store(&gForceKeyframe, 1);
         return;
     }
 
-    const char *hdr = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-    if (send_all(c, hdr, strlen(hdr)) < 0) { close(c); return; }
-    dispatch_async(self.netQueue, ^{
-        [self.clients addObject:@(c)];
-        atomic_fetch_add(&gClientCount, 1);
-    });
+    if (strncmp(path, "/preview", 8) == 0 || strncmp(path, "/stream", 7) == 0) {
+        const char *hdr = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+        if (send_all(c, hdr, strlen(hdr)) < 0) { close(c); return; }
+        BOOL preview = (strncmp(path, "/preview", 8) == 0);
+        [self registerClient:c mode:(preview ? StreamClientModePreview : StreamClientModeMjpeg)];
+        return;
+    }
+
+    if (strcmp(path, "/favicon.ico") == 0) {
+        respond_raw(c, "image/x-icon", "204 No Content", "", 0);
+        close(c);
+        return;
+    }
+
+    respond_text(c, "404 Not Found", "not found");
+    close(c);
 }
 
 - (void)captureOutput:(AVCaptureOutput *)output didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer fromConnection:(AVCaptureConnection *)connection {
-    int jpegClients = atomic_load(&gClientCount);
-    int h264Clients = atomic_load(&gH264ClientCount);
-    if (jpegClients == 0 && h264Clients == 0) {
+    [self.clientsLock lock];
+    NSArray<StreamClient *> *h264Clients = [self.h264Clients copy];
+    NSArray<StreamClient *> *jpegClients = [self.jpegClients copy];
+    NSArray<StreamClient *> *previewClients = [self.previewClients copy];
+    [self.clientsLock unlock];
+    if (h264Clients.count == 0 && jpegClients.count == 0 && previewClients.count == 0) {
         atomic_store(&gActualFPS, 0);
         atomic_store(&gKbps, 0);
         return;
@@ -1193,17 +1375,25 @@ static void H264OutputCallback(void *refCon, void *sourceFrameRefCon, OSStatus s
     int maxF = atomic_load(&gMaxFPS);
     if (maxF > 0 && fps > maxF) fps = maxF;
     if (fps < 1) fps = 1;
-    CMTime samplePts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
-    double pts = CMTIME_IS_VALID(samplePts) ? CMTimeGetSeconds(samplePts) : CACurrentMediaTime();
-    double period = 1.0 / fps;
-    if (self.pacingFps != fps || self.lastPts <= 0 || pts < self.lastPts || pts - self.lastPts > 1.0) {
-        self.pacingFps = fps;
-        self.nextSendPts = pts;
+    // The capture device already runs at the requested rate when the format supports it.
+    // Only pace by dropping frames when capture runs faster than the target (e.g. 60 -> 45).
+    // Bypassing pacing when rates match avoids dropping frames on PTS jitter (~58 instead of 60 fps).
+    int captureRate = atomic_load(&gCaptureRate);
+    if (captureRate > fps) {
+        CMTime samplePts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+        double pts = CMTIME_IS_VALID(samplePts) ? CMTimeGetSeconds(samplePts) : CACurrentMediaTime();
+        double period = 1.0 / fps;
+        if (self.pacingFps != fps || self.lastPts <= 0 || pts < self.lastPts || pts - self.lastPts > 1.0) {
+            self.pacingFps = fps;
+            self.nextSendPts = pts;
+        }
+        self.lastPts = pts;
+        if (pts + 0.0005 < self.nextSendPts) return;
+        self.nextSendPts += period;
+        if (self.nextSendPts < pts - period) self.nextSendPts = pts + period;
+    } else {
+        self.pacingFps = 0;
     }
-    self.lastPts = pts;
-    if (pts + 0.0005 < self.nextSendPts) return;
-    self.nextSendPts += period;
-    if (self.nextSendPts < pts - period) self.nextSendPts = pts + period;
 
     CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!pb) return;
@@ -1222,6 +1412,13 @@ static void H264OutputCallback(void *refCon, void *sourceFrameRefCon, OSStatus s
     CGFloat tw = 1280, th = 720;
     resolutionBox(atomic_load(&gResIndex), &tw, &th);
     sw = ci.extent.size.width; sh = ci.extent.size.height;
+    // Portrait frames use a portrait target box: 720p -> 720x1280, 1080p -> 1080x1920, etc.
+    // Without the swap a portrait 720p frame is squeezed to 405x720 and then upscaled by the PC.
+    if (sh > sw) {
+        CGFloat tmp = tw;
+        tw = th;
+        th = tmp;
+    }
     if (sw > 0 && sh > 0) {
         CGFloat s = fmin(tw / sw, th / sh);
         if (s < 0.999) {
@@ -1235,8 +1432,9 @@ static void H264OutputCallback(void *refCon, void *sourceFrameRefCon, OSStatus s
     atomic_store(&gOutH, outH);
     bool produced = false;
 
-    if (h264Clients > 0) {
-        int bitrate = H264BitrateForQuality(atomic_load(&gJpegQuality));
+    if (h264Clients.count > 0) {
+        // gH264Kbps is in kbps; VideoToolbox expects bits per second.
+        int bitrate = atomic_load(&gH264Kbps) * 1000;
         if ([self ensureH264SessionForWidth:outW height:outH fps:fps bitrate:bitrate]) {
             CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(self.h264Session);
             CVPixelBufferRef pix = NULL;
@@ -1261,59 +1459,34 @@ static void H264OutputCallback(void *refCon, void *sourceFrameRefCon, OSStatus s
         }
     }
 
-    if (jpegClients > 0) {
-        CGImageRef cg = [self.ciContext createCGImage:ci fromRect:ci.extent];
-        if (cg) {
-            UIImage *img = [UIImage imageWithCGImage:cg scale:1.0 orientation:UIImageOrientationUp];
-            CGImageRelease(cg);
-            double q = atomic_load(&gJpegQuality);
-            NSData *jpeg = [[NSData alloc] initWithData:UIImageJPEGRepresentation(img, q)];
-            if (jpeg.length) {
-                if (h264Clients == 0) [self addStatsBytes:(long long)jpeg.length];
+    if (jpegClients.count > 0) {
+        NSData *pkt = [self mjpegPacketForImage:ci quality:atomic_load(&gJpegQuality)];
+        if (pkt) {
+            for (StreamClient *client in jpegClients) [client enqueue:pkt];
+            if (h264Clients.count == 0) [self addStatsBytes:(long long)pkt.length];
+            produced = true;
+        }
+    }
 
-                NSString *part = [NSString stringWithFormat:@"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %lu\r\n\r\n", (unsigned long)jpeg.length];
-                NSMutableData *pkt = [[part dataUsingEncoding:NSASCIIStringEncoding] mutableCopy];
-                [pkt appendData:jpeg];
-                [pkt appendBytes:"\r\n" length:2];
-
-                [self.packetLock lock];
-                self.latestPacket = pkt;
-                BOOL schedule = !self.packetScheduled;
-                self.packetScheduled = YES;
-                [self.packetLock unlock];
-                if (schedule) {
-                    dispatch_async(self.netQueue, ^{ [self drainLatestPacket]; });
-                }
+    if (previewClients.count > 0) {
+        double now = CACurrentMediaTime();
+        if (now - self.lastPreviewTime >= 1.0 / kPreviewFPS) {
+            self.lastPreviewTime = now;
+            CIImage *pci = ci;
+            CGFloat pw = ci.extent.size.width, ph = ci.extent.size.height;
+            if (pw > 0 && ph > 0) {
+                CGFloat ps = fmin(1.0, fmin(kPreviewMaxW / pw, kPreviewMaxH / ph));
+                if (ps < 0.999) pci = [ci imageByApplyingTransform:CGAffineTransformMakeScale(ps, ps)];
+            }
+            NSData *pkt = [self mjpegPacketForImage:pci quality:0.45];
+            if (pkt) {
+                for (StreamClient *client in previewClients) [client enqueue:pkt];
+                if (h264Clients.count == 0 && jpegClients.count == 0) [self addStatsBytes:(long long)pkt.length];
                 produced = true;
             }
         }
     }
     if (produced) [self addStatsFrame];
-}
-
-- (void)drainLatestPacket {
-    for (;;) {
-        [self.packetLock lock];
-        NSData *pkt = self.latestPacket;
-        self.latestPacket = nil;
-        if (!pkt) {
-            self.packetScheduled = NO;
-            [self.packetLock unlock];
-            return;
-        }
-        [self.packetLock unlock];
-
-        if (self.clients.count == 0) continue;
-        NSMutableIndexSet *dead = [NSMutableIndexSet indexSet];
-        for (NSUInteger i = 0; i < self.clients.count; i++) {
-            int c = [self.clients[i] intValue];
-            if (send_all(c, pkt.bytes, pkt.length) < 0) { close(c); [dead addIndex:i]; }
-        }
-        if (dead.count > 0) {
-            [self.clients removeObjectsAtIndexes:dead];
-            atomic_fetch_sub(&gClientCount, (int)dead.count);
-        }
-    }
 }
 
 @end

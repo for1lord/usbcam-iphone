@@ -2,12 +2,15 @@
 #include <windows.h>
 #include <mfapi.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <vector>
 #include "h264dec.h"
 
 // Test harness: input is an Annex B H.264 stream with AUD NAL units (x264 aud=1).
 int main(int argc, char **argv) {
-    if (argc < 3) { printf("usage: test_h264dec in.264 out.ppm\n"); return 2; }
+    if (argc < 3) { printf("usage: test_h264dec in.264 out.ppm [width height]\n"); return 2; }
+    int hintW = argc >= 5 ? atoi(argv[3]) : 608;
+    int hintH = argc >= 5 ? atoi(argv[4]) : 1080;
     FILE *f = fopen(argv[1], "rb");
     if (!f) { printf("cannot open input\n"); return 1; }
     fseek(f, 0, SEEK_END);
@@ -35,7 +38,7 @@ int main(int argc, char **argv) {
                 if (t == 5 || t == 7) key = true;
             }
         }
-        if (!dec.IsOpen() && key) dec.Init(au.data(), au.size(), 608, 1080);
+        if (!dec.IsOpen() && key) dec.Init(au.data(), au.size(), hintW, hintH, 30);
         if (dec.IsOpen()) {
             if (dec.Decode(au.data(), au.size(), (int64_t)frames * 33, rgb, outW, outH)) {
                 decoded++;

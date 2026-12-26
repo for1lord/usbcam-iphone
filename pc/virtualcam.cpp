@@ -40,6 +40,8 @@ static const FormatDesc kFormats[] = {
     {640, 480, &MEDIASUBTYPE_RGB32, 32},
     {1280, 720, &MEDIASUBTYPE_RGB32, 32},
     {1920, 1080, &MEDIASUBTYPE_RGB32, 32},
+    {720, 1280, &MEDIASUBTYPE_RGB32, 32},
+    {1080, 1920, &MEDIASUBTYPE_RGB32, 32},
 };
 static const int kFormatCount = (int)(sizeof(kFormats) / sizeof(kFormats[0]));
 
@@ -161,7 +163,7 @@ private:
     volatile LONG m_ref;
     IReferenceClock *m_clock;
     IFilterGraph *m_graph;
-    FILTER_STATE m_state;
+    std::atomic<FILTER_STATE> m_state;
     CamPin *m_pin;
     int m_formatIdx;
     std::thread m_thread;
@@ -170,14 +172,15 @@ private:
     HANDLE m_map;
     USBCamSharedHeader *m_hdr;
     uint8_t *m_view;
-    std::vector<uint8_t> m_stage;
-    std::vector<uint8_t> m_rgb;
     std::mutex m_mapMutex;
+    // Fixed-point horizontal sampling map for the scaling path, cached across frames.
+    std::vector<int> m_mapX0, m_mapX1, m_mapWx;
+    int m_mapSw = -1, m_mapDw = -1;
 
     void OpenShared();
     void CloseShared();
     bool ReadFrame(std::vector<uint8_t> &out, int &sw, int &sh);
-    void Render(int tw, int th, const GUID &subtype, std::vector<uint8_t> &out, const std::vector<uint8_t> &src, int sw, int sh);
+    void Render(int tw, int th, const GUID &subtype, uint8_t *out, const std::vector<uint8_t> &src, int sw, int sh);
     void Worker();
     void StartWorker();
     void StopWorker();
@@ -607,22 +610,22 @@ HRESULT CamFilter::GetClassID(CLSID *pClassID) {
 }
 
 HRESULT CamFilter::Stop() {
-    m_state = State_Stopped;
+    m_state.store(State_Stopped);
     StopWorker();
     return S_OK;
 }
 HRESULT CamFilter::Pause() {
-    m_state = State_Paused;
+    m_state.store(State_Paused);
     return S_OK;
 }
 HRESULT CamFilter::Run(REFERENCE_TIME) {
-    m_state = State_Running;
+    m_state.store(State_Running);
     if (m_connected) StartWorker();
     return S_OK;
 }
 HRESULT CamFilter::GetState(DWORD, FILTER_STATE *pState) {
     if (!pState) return E_POINTER;
-    *pState = m_state;
+    *pState = m_state.load();
     return S_OK;
 }
 HRESULT CamFilter::SetSyncSource(IReferenceClock *pClock) {
@@ -681,7 +684,7 @@ void CamFilter::SetOutputFormat(int idx) {
 void CamFilter::OnPinConnected() {
     m_connected = true;
     OpenShared();
-    if (m_state == State_Running) StartWorker();
+    if (m_state.load() == State_Running) StartWorker();
 }
 
 void CamFilter::OnPinDisconnected() {
@@ -710,25 +713,27 @@ bool CamFilter::ReadFrame(std::vector<uint8_t> &out, int &sw, int &sh) {
     if (!m_view) OpenShared();
     if (!m_view) return false;
     const uint8_t *px = m_view + sizeof(USBCamSharedHeader);
-    for (int attempt = 0; attempt < 6; attempt++) {
+    for (int attempt = 0; attempt < 16; attempt++) {
         LONG64 s1 = *(volatile LONG64 *)&m_hdr->seq; MemoryBarrier();
-        if (s1 == 0 || (s1 & 1)) { Sleep(1); continue; }
+        if (s1 == 0 || (s1 & 1)) { if (attempt >= 2) SwitchToThread(); continue; }
         int w = m_hdr->width, h = m_hdr->height;
-        if (w <= 0 || h <= 0 || w > USBCAM_MAX_W || h > USBCAM_MAX_H) { Sleep(1); continue; }
+        if (w <= 0 || h <= 0 || w > USBCAM_MAX_W || h > USBCAM_MAX_H) { if (attempt >= 2) SwitchToThread(); continue; }
         size_t bytes = (size_t)w * h * 3;
         out.resize(bytes);
         memcpy(out.data(), px, bytes);
         MemoryBarrier();
-        MemoryBarrier(); LONG64 s2 = *(volatile LONG64 *)&m_hdr->seq;
+        LONG64 s2 = *(volatile LONG64 *)&m_hdr->seq;
         if (s1 == s2) { sw = w; sh = h; return true; }
+        // Writer updated the frame during the copy: yield briefly and retry instead of Sleep(1).
+        if (attempt >= 1) SwitchToThread();
     }
     return false;
 }
 
-void CamFilter::Render(int tw, int th, const GUID &subtype, std::vector<uint8_t> &out, const std::vector<uint8_t> &src, int sw, int sh) {
+void CamFilter::Render(int tw, int th, const GUID &subtype, uint8_t *out, const std::vector<uint8_t> &src, int sw, int sh) {
     int bpp = (subtype == MEDIASUBTYPE_RGB32) ? 4 : (subtype == MEDIASUBTYPE_YUY2) ? 2 : 3;
     size_t total = (size_t)tw * th * bpp;
-    out.assign(total, 0);
+    memset(out, 0, total);
 
     float scale = (float)tw / sw;
     if ((float)th / sh < scale) scale = (float)th / sh;
@@ -744,33 +749,79 @@ void CamFilter::Render(int tw, int th, const GUID &subtype, std::vector<uint8_t>
     if (subtype == MEDIASUBTYPE_RGB24) {
         for (int y = 0; y < dh; y++) {
             float sy = ((y + 0.5f) * sh / dh) - 0.5f;
-            uint8_t *row = out.data() + ((size_t)(y + y0) * tw + x0) * 3;
+            uint8_t *row = out + ((size_t)(y + y0) * tw + x0) * 3;
             for (int x = 0; x < dw; x++) {
                 float sx = ((x + 0.5f) * sw / dw) - 0.5f;
                 InterpRGB(src.data(), sw, sh, sx, sy, row + x * 3);
             }
         }
     } else if (subtype == MEDIASUBTYPE_RGB32) {
-        for (int y = 0; y < dh; y++) {
-            uint8_t *row = out.data() + ((size_t)(y + y0) * tw + x0) * 4;
-            if (dw == sw && dh == sh) {
+        if (dw == sw && dh == sh) {
+            for (int y = 0; y < dh; y++) {
+                uint8_t *row = out + ((size_t)(y + y0) * tw + x0) * 4;
                 const uint8_t *srow = src.data() + (size_t)y * sw * 3;
+                uint32_t *drow = (uint32_t *)row;
                 for (int x = 0; x < dw; x++) {
-                    row[x * 4 + 0] = srow[x * 3 + 2];
-                    row[x * 4 + 1] = srow[x * 3 + 1];
-                    row[x * 4 + 2] = srow[x * 3 + 0];
-                    row[x * 4 + 3] = 255;
+                    drow[x] = ((uint32_t)srow[x * 3 + 2]) | ((uint32_t)srow[x * 3 + 1] << 8) |
+                              ((uint32_t)srow[x * 3 + 0] << 16) | 0xFF000000u;
                 }
-            } else {
-                float sy = ((y + 0.5f) * sh / dh) - 0.5f;
+            }
+        } else {
+            if (m_mapSw != sw || m_mapDw != dw) {
+                m_mapX0.resize((size_t)dw);
+                m_mapX1.resize((size_t)dw);
+                m_mapWx.resize((size_t)dw);
                 for (int x = 0; x < dw; x++) {
-                    float sx = ((x + 0.5f) * sw / dw) - 0.5f;
-                    uint8_t rgb[3];
-                    InterpRGB(src.data(), sw, sh, sx, sy, rgb);
-                    row[x * 4 + 0] = rgb[2];
-                    row[x * 4 + 1] = rgb[1];
-                    row[x * 4 + 2] = rgb[0];
-                    row[x * 4 + 3] = 255;
+                    // 8-bit fixed point: 0..(sw-1)*256
+                    long long sx = ((long long)(2 * x + 1) * sw * 256LL) / (2LL * dw) - 128LL;
+                    long long maxSx = (long long)(sw - 1) << 8;
+                    if (sx < 0) sx = 0;
+                    if (sx > maxSx) sx = maxSx;
+                    int ix = (int)(sx >> 8);
+                    m_mapX0[x] = ix;
+                    m_mapX1[x] = (ix + 1 < sw) ? ix + 1 : ix;
+                    m_mapWx[x] = (int)(sx & 255);
+                }
+                m_mapSw = sw;
+                m_mapDw = dw;
+            }
+            const int *mapX0 = m_mapX0.data();
+            const int *mapX1 = m_mapX1.data();
+            const int *mapWx = m_mapWx.data();
+            const uint8_t *srcData = src.data();
+            for (int y = 0; y < dh; y++) {
+                long long sy = ((long long)(2 * y + 1) * sh * 256LL) / (2LL * dh) - 128LL;
+                long long maxSy = (long long)(sh - 1) << 8;
+                if (sy < 0) sy = 0;
+                if (sy > maxSy) sy = maxSy;
+                int iy = (int)(sy >> 8);
+                int fy = (int)(sy & 255);
+                int iwy = 256 - fy;
+                int iy1 = (iy + 1 < sh) ? iy + 1 : iy;
+                const uint8_t *r0 = srcData + (size_t)iy * sw * 3;
+                const uint8_t *r1 = srcData + (size_t)iy1 * sw * 3;
+                uint8_t *row = out + ((size_t)(y + y0) * tw + x0) * 4;
+                for (int x = 0; x < dw; x++) {
+                    int xa = mapX0[x], xb = mapX1[x];
+                    int wx = mapWx[x], iwx = 256 - wx;
+                    const uint8_t *p00 = r0 + xa * 3;
+                    const uint8_t *p10 = r0 + xb * 3;
+                    const uint8_t *p01 = r1 + xa * 3;
+                    const uint8_t *p11 = r1 + xb * 3;
+                    int tr = p00[0] * iwx + p10[0] * wx;
+                    int tg = p00[1] * iwx + p10[1] * wx;
+                    int tb = p00[2] * iwx + p10[2] * wx;
+                    int br = p01[0] * iwx + p11[0] * wx;
+                    int bg = p01[1] * iwx + p11[1] * wx;
+                    int bb = p01[2] * iwx + p11[2] * wx;
+                    uint8_t *px = row + x * 4;
+                    int r = (tr * iwy + br * fy + 128) >> 16;
+                    int g = (tg * iwy + bg * fy + 128) >> 16;
+                    int b = (tb * iwy + bb * fy + 128) >> 16;
+                    px[0] = (uint8_t)b;
+                    px[1] = (uint8_t)g;
+                    px[2] = (uint8_t)r;
+                    px[3] = 255;
                 }
             }
         }
@@ -778,7 +829,7 @@ void CamFilter::Render(int tw, int th, const GUID &subtype, std::vector<uint8_t>
         // YUY2
         for (int y = 0; y < dh; y++) {
             float sy = ((y + 0.5f) * sh / dh) - 0.5f;
-            uint8_t *row = out.data() + ((size_t)(y + y0) * tw + x0) * 2;
+            uint8_t *row = out + ((size_t)(y + y0) * tw + x0) * 2;
             for (int x = 0; x < dw; x += 2) {
                 uint8_t rgb[2][3];
                 float sx0 = ((x + 0.5f) * sw / dw) - 0.5f;
@@ -835,29 +886,43 @@ void CamFilter::Worker() {
     int tw = kFormats[idx].width, th = kFormats[idx].height;
     const GUID subtype = *kFormats[idx].subtype;
     int frameBytes = FrameBytes(tw, th, subtype);
-    std::vector<uint8_t> src;
+    std::vector<uint8_t> src, lastSrc;
+    int lastW = 0, lastH = 0;
+    bool haveLast = false;
     REFERENCE_TIME rt = 0;
     auto next = std::chrono::steady_clock::now();
+    const auto framePeriod = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+        std::chrono::duration<double>(1.0 / kFps));
 
     while (!m_stop) {
-        if (m_state == State_Paused) { Sleep(5); next = std::chrono::steady_clock::now(); continue; }
-        if (m_state != State_Running) { Sleep(5); continue; }
+        FILTER_STATE state = m_state.load();
+        if (state == State_Paused) { Sleep(5); next = std::chrono::steady_clock::now(); continue; }
+        if (state != State_Running) { Sleep(5); continue; }
 
         IMediaSample *sample = nullptr;
         HRESULT hr = alloc->GetBuffer(&sample, nullptr, nullptr, 0);
         if (FAILED(hr) || !sample) { Sleep(5); continue; }
         BYTE *dst = nullptr;
         if (SUCCEEDED(sample->GetPointer(&dst)) && dst) {
-            int sw = 0, sh = 0;
-            bool got = ReadFrame(src, sw, sh);
-            if (got && sw > 0 && sh > 0) {
-                Render(tw, th, subtype, m_stage, src, sw, sh);
-            } else {
-                m_stage.assign(frameBytes, 0);
-            }
             LONG cap = sample->GetSize();
             LONG n = cap < frameBytes ? cap : frameBytes;
-            memcpy(dst, m_stage.data(), (size_t)n);
+            if (n > 0) {
+                int sw = 0, sh = 0;
+                // Swap the read buffer with the last good frame: no extra copy per frame,
+                // and a seqlock collision repeats the previous frame instead of flashing black.
+                bool fresh = (n == frameBytes) && ReadFrame(src, sw, sh) && sw > 0 && sh > 0;
+                if (fresh) {
+                    src.swap(lastSrc);
+                    lastW = sw;
+                    lastH = sh;
+                    haveLast = true;
+                }
+                if (haveLast) {
+                    Render(tw, th, subtype, dst, lastSrc, lastW, lastH);
+                } else {
+                    memset(dst, 0, (size_t)n);
+                }
+            }
             sample->SetActualDataLength(n);
             REFERENCE_TIME rtEnd = rt + kFrameDur;
             sample->SetTime(&rt, &rtEnd);
@@ -868,7 +933,7 @@ void CamFilter::Worker() {
         }
         sample->Release();
 
-        next += std::chrono::microseconds(1000000 / kFps);
+        next += framePeriod;
         auto now = std::chrono::steady_clock::now();
         if (next > now) std::this_thread::sleep_until(next);
         else if (now - next > std::chrono::milliseconds(200)) next = now;
