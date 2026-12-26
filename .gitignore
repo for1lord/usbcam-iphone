@@ -6,6 +6,7 @@ sdk/
 *.o
 *.ppm
 *.png
+!masks/*.png
 *.264
 !pc/testdata/*.264
 *.raw

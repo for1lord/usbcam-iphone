@@ -63,6 +63,17 @@ Get the single release archive `USBCam-vX.Y.Z.zip` from [Releases](../../release
 - Capture, encoder callbacks and socket I/O are decoupled: each client has a queue drained on its own GCD worker. Slow or dead clients never block VideoToolbox.
 - Portrait frames are encoded at portrait resolution (720p → 720×1280, 1080p → 1080×1920, 4K → 2160×3840) and letterboxed into the selected virtual camera output (640×480, 1280×720, 1920×1080, 720×1280, 1080×1920, RGB32, 60 fps).
 
+## Rounded camera corners in OBS
+
+Ready masks live in `masks\`:
+
+- `rounded_1920x1080_r48.png`, `rounded_1280x720_r32.png`, `rounded_640x480_r24.png` for 16:9 and 4:3;
+- `rounded_1080x1920_r48.png`, `rounded_720x1280_r32.png` for vertical video.
+
+In OBS: right-click the camera source → **Filters** → **+** → **Image Mask/Blend** → choose the PNG matching the source aspect → type **Mask (Alpha Channel)**. If corners and center are swapped, use inverted alpha or color channel. Corners become transparent and show the scene background.
+
+Custom radius: `powershell -ExecutionPolicy Bypass -File .\tools\make-rounded-mask.ps1 -Width 1920 -Height 1080 -Radius 64 -OutFile .\masks\rounded_1920x1080_r64.png`.
+
 ## Build
 
 Requires [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) with `clang++`/`clang`. Tested with clang 23 (llvm-mingw, UCRT x86_64).
