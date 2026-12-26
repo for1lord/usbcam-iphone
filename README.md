@@ -130,7 +130,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 ### Тест H.264-декодера ПК
 
 ```powershell
-clang++ --target=x86_64-w64-windows-gnu -std=c++17 -O2 -o test_h264dec.exe test_h264dec.cpp `
+clang++ --target=x86_64-w64-windows-gnu -std=c++17 -O2 -static -o test_h264dec.exe test_h264dec.cpp `
   -lmfplat -lmfuuid -lwmcodecdspuuid -lstrmiids -lole32
 # в репозитории уже есть тестовый Annex B H.264 (AUD, без B-кадров) и не нужен ffmpeg
 # ширина и высота обязательны; если в Windows нет H.264 MFT (Windows N), тест печатает SKIP и выходит с кодом 0

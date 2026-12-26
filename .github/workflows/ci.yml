@@ -40,7 +40,7 @@ jobs:
       - name: Build H.264 decoder test
         run: |
           $clang = Join-Path "${{ steps.toolchain.outputs.bin }}" "clang++.exe"
-          & $clang --target=x86_64-w64-windows-gnu -std=c++17 -O2 `
+          & $clang --target=x86_64-w64-windows-gnu -std=c++17 -O2 -static `
             -o test_h264dec.exe pc/test_h264dec.cpp `
             -lmfplat -lmfuuid -lwmcodecdspuuid -lstrmiids -lole32
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
