@@ -14,22 +14,32 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: msys2/setup-msys2@v2
+        id: msys2
         with:
           msystem: CLANG64
           update: true
           install: mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-ffmpeg
+
+      - name: Resolve toolchain
+        id: toolchain
+        run: |
+          $sys = $env:MSYSTEM.ToLowerInvariant()
+          $bin = Join-Path "${{ steps.msys2.outputs.msys2-location }}" "$sys\bin"
+          Write-Host "Toolchain bin: $bin"
+          if (-not (Test-Path $bin)) { throw "Toolchain bin directory not found: $bin" }
+          "bin=$bin" >> $env:GITHUB_OUTPUT
 
       - name: Check version consistency
         run: ./tools/check-version.ps1
 
       - name: Build PC binaries
         run: |
-          $clang = (& msys2 -c 'cygpath -w "$(command -v clang++)"').Trim()
+          $clang = Join-Path "${{ steps.toolchain.outputs.bin }}" "clang++.exe"
           ./pc/build.ps1 -Clang $clang
 
       - name: Build H.264 decoder test
         run: |
-          $clang = (& msys2 -c 'cygpath -w "$(command -v clang++)"').Trim()
+          $clang = Join-Path "${{ steps.toolchain.outputs.bin }}" "clang++.exe"
           & $clang --target=x86_64-w64-windows-gnu -std=c++17 -O2 `
             -o test_h264dec.exe pc/test_h264dec.cpp `
             -lmfplat -lmfuuid -lwmcodecdspuuid -lstrmiids -lole32
@@ -37,7 +47,7 @@ jobs:
 
       - name: Run H.264 decoder test
         run: |
-          $ffmpeg = (& msys2 -c 'cygpath -w "$(command -v ffmpeg)"').Trim()
+          $ffmpeg = Join-Path "${{ steps.toolchain.outputs.bin }}" "ffmpeg.exe"
           & $ffmpeg -y -loglevel error -f lavfi `
             -i "testsrc2=size=608x1080:rate=30" -t 2 -c:v libx264 -bf 0 -g 30 `
             -x264-params aud=1 -pix_fmt yuv420p -f h264 test.264
