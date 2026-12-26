@@ -18,9 +18,17 @@
 #include <chrono>
 #include "shared.h"
 #include "h264dec.h"
+#if defined(__has_include)
+#  if __has_include("usbcam_version.h")
+#    include "usbcam_version.h"
+#  endif
+#endif
+#ifndef USBCAM_VERSION
+#define USBCAM_VERSION L"dev"
+#endif
 
 static const int kDevicePort = 7777;
-static const int kProxyPort = 17777;
+static const int kDefaultProxyPort = 17777; // preferred; fallback is any free loopback port
 static const UINT kTrayMsg = WM_APP + 1;
 static const UINT kTrayId = 1;
 
@@ -30,6 +38,7 @@ static HANDLE g_map = nullptr;
 static uint8_t *g_view = nullptr;
 static std::atomic<bool> g_quit(false);
 static std::atomic<bool> g_proxyOk(false);
+static std::atomic<int> g_proxyPort(kDefaultProxyPort);
 static std::atomic<int> g_activeProxyClients(0);
 static std::string g_sessionToken;
 static bool g_filterOk = false;
@@ -235,7 +244,7 @@ static void SharedClear() {
 
 static void SharedWriteFrame(const uint8_t *rgb, int w, int h) {
     if (!g_view) return;
-    if ((size_t)w * h * 3 > USBCAM_FRAME_BYTES) return;
+    if (w <= 0 || h <= 0 || w > USBCAM_MAX_DIM || h > USBCAM_MAX_DIM || (size_t)w * h > USBCAM_MAX_PIXELS) return;
     USBCamSharedHeader *sh = (USBCamSharedHeader *)g_view;
     uint8_t *px = g_view + sizeof(USBCamSharedHeader);
     InterlockedIncrement64(&sh->seq); // odd: writer active
@@ -258,7 +267,7 @@ static bool DecodeJpeg(const uint8_t *data, size_t len, int &w, int &h, std::vec
     if (!bmp || bmp->GetLastStatus() != Gdiplus::Ok) { delete bmp; return false; }
     w = (int)bmp->GetWidth();
     h = (int)bmp->GetHeight();
-    if (w <= 0 || h <= 0 || w > USBCAM_MAX_W || h > USBCAM_MAX_H) { delete bmp; return false; }
+    if (w <= 0 || h <= 0 || w > USBCAM_MAX_DIM || h > USBCAM_MAX_DIM || (size_t)w * h > USBCAM_MAX_PIXELS) { delete bmp; return false; }
     Gdiplus::Rect r(0, 0, w, h);
     Gdiplus::BitmapData bd;
     memset(&bd, 0, sizeof(bd));
@@ -301,6 +310,7 @@ static uint32_t ReadLE32(const uint8_t *p) {
 static void StreamWorker() {
     std::vector<uint8_t> rgb;
     int fpsEstimate = 60;
+    bool preferMjpeg = false; // set when the Media Foundation H.264 decoder is unavailable
     while (!g_quit) {
         uint32_t id = 0;
         std::string serial;
@@ -318,7 +328,9 @@ static void StreamWorker() {
             continue;
         }
         // Request H.264 first. Older USBCam builds ignore the path and answer with MJPEG.
-        std::string req = "GET /h264 HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nConnection: close\r\n\r\n";
+        // If no H.264 MFT is installed (e.g. Windows N), fall back to full MJPEG via /stream.
+        std::string req = std::string("GET ") + (preferMjpeg ? "/stream" : "/h264") +
+            " HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nConnection: close\r\n\r\n";
         if (!SendAll(s, req.data(), req.size())) { closesocket(s); Sleep(300); continue; }
         std::string buf;
         size_t respEnd = std::string::npos;
@@ -347,7 +359,7 @@ static void StreamWorker() {
             if (now - fpsStart >= 1000) {
                 int fps = (int)(fpsFrames * 1000 / (now - fpsStart));
                 if (fps >= 1 && fps <= 240) fpsEstimate = fps;
-                SetStatus(L"Live: %dx%d, %d fps (%ls)\nCamera: \"USB Cam (iPhone)\"\nSettings: http://127.0.0.1:%d/control", lastW, lastH, fps, mode, kProxyPort);
+                SetStatus(L"Live: %dx%d, %d fps (%ls)\nCamera: \"USB Cam (iPhone)\"\nSettings: http://127.0.0.1:%d/control", lastW, lastH, fps, mode, g_proxyPort.load());
                 fpsStart = now;
                 fpsFrames = 0;
             }
@@ -375,7 +387,13 @@ static void StreamWorker() {
                 const uint8_t *payload = (const uint8_t *)buf.data() + 20;
                 bool key = (flags & 1) != 0;
                 if (dec.IsOpen() && (pw != (uint32_t)dec.Width() || ph != (uint32_t)dec.Height())) dec.Close();
-                if (!dec.IsOpen() && key) dec.Init(payload, pktLen, (int)pw, (int)ph, fpsEstimate);
+                if (!dec.IsOpen() && key) {
+                    if (!dec.Init(payload, pktLen, (int)pw, (int)ph, fpsEstimate)) {
+                        // No usable H.264 decoder MFT: switch to the MJPEG path on reconnect.
+                        preferMjpeg = true;
+                        break;
+                    }
+                }
                 if (dec.IsOpen()) {
                     int outW = 0, outH = 0;
                     if (dec.Decode(payload, pktLen, (int64_t)NowMs(), rgb, outW, outH)) {
@@ -463,15 +481,17 @@ static bool IsAllowedHost(const std::string &req) {
     std::string host;
     if (!GetHeaderValue(req, "Host", host)) return false;
     host = LowerAscii(host);
-    return host == "127.0.0.1:17777" || host == "localhost:17777" ||
-           host == "127.0.0.1" || host == "localhost";
+    std::string port = std::to_string(g_proxyPort.load());
+    return host == "127.0.0.1" || host == "localhost" ||
+           host == "127.0.0.1:" + port || host == "localhost:" + port;
 }
 
 static bool IsSameOriginRequest(const std::string &req) {
     std::string origin;
     if (GetHeaderValue(req, "Origin", origin)) {
         origin = LowerAscii(origin);
-        if (origin != "http://127.0.0.1:17777" && origin != "http://localhost:17777") return false;
+        std::string port = std::to_string(g_proxyPort.load());
+        if (origin != "http://127.0.0.1:" + port && origin != "http://localhost:" + port) return false;
     }
     std::string site;
     if (GetHeaderValue(req, "Sec-Fetch-Site", site)) {
@@ -546,7 +566,8 @@ static void ProxyClientInner(SOCKET c) {
         return;
     }
     if (!HasSessionCookie(req)) {
-        SendHttpError(c, "403 Forbidden", "Open http://127.0.0.1:17777/control first");
+        std::string msg = "Open http://127.0.0.1:" + std::to_string(g_proxyPort.load()) + "/control first";
+        SendHttpError(c, "403 Forbidden", msg.c_str());
         closesocket(c);
         return;
     }
@@ -603,20 +624,40 @@ static void ProxyClient(SOCKET c) {
     g_activeProxyClients--;
 }
 
-static void ProxyWorker() {
+static SOCKET BindProxyListener(uint16_t requestedPort, int &actualPort) {
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (s == INVALID_SOCKET) return;
+    if (s == INVALID_SOCKET) return INVALID_SOCKET;
     int one = 1;
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
+    setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&one, sizeof(one));
     sockaddr_in a;
     memset(&a, 0, sizeof(a));
     a.sin_family = AF_INET;
-    a.sin_port = htons(kProxyPort);
+    a.sin_port = htons(requestedPort);
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (bind(s, (sockaddr *)&a, sizeof(a)) != 0 || listen(s, 16) != 0) {
         closesocket(s);
-        return;
+        return INVALID_SOCKET;
     }
+    sockaddr_in bound;
+    int boundLen = sizeof(bound);
+    memset(&bound, 0, sizeof(bound));
+    if (getsockname(s, (sockaddr *)&bound, &boundLen) != 0) {
+        closesocket(s);
+        return INVALID_SOCKET;
+    }
+    actualPort = ntohs(bound.sin_port);
+    return s;
+}
+
+static void ProxyWorker() {
+    int port = 0;
+    SOCKET s = BindProxyListener((uint16_t)kDefaultProxyPort, port);
+    if (s == INVALID_SOCKET) {
+        // Preferred port is busy: let the OS pick any free loopback port.
+        s = BindProxyListener(0, port);
+    }
+    if (s == INVALID_SOCKET) return;
+    g_proxyPort = port;
     g_proxyOk = true;
     while (!g_quit) {
         fd_set rfds;
@@ -730,9 +771,9 @@ static std::wstring BuildDiagnostics() {
     }
     wchar_t buf[2048];
     _snwprintf(buf, 2047,
-        L"USBCam PC diagnostics\r\nVersion: 1.3.3\r\nStatus: %ls\r\nProxy 127.0.0.1:%d: %ls\r\n"
+        L"USBCam PC diagnostics\r\nVersion: %ls\r\nStatus: %ls\r\nProxy 127.0.0.1:%d: %ls\r\n"
         L"Filter registration: %ls\r\nAutostart: %ls\r\nShared frame: %dx%d\r\nExe: %ls\r\nDLL: %ls",
-        status.c_str(), kProxyPort, g_proxyOk ? L"OK" : L"FAILED",
+        USBCAM_VERSION, status.c_str(), g_proxyPort.load(), g_proxyOk ? L"OK" : L"FAILED",
         g_filterOk ? L"OK" : L"FAILED", IsAutostartEnabled() ? L"on" : L"off",
         sw, sh, exe, dll.c_str());
     buf[2047] = 0;
@@ -817,7 +858,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     std::lock_guard<std::mutex> lk(g_statusMutex);
                     text = g_status;
                 }
-                if (!g_proxyOk) text = L"WARNING: local control port 127.0.0.1:17777 is unavailable.\r\n" + text;
+                if (!g_proxyOk) text = L"WARNING: local control server is unavailable.\r\n" + text;
                 if (!g_filterOk) text = L"ERROR: USBCamVirtualCam.dll missing or registration failed.\r\n" + text;
                 SetWindowTextW(g_statusLabel, text.c_str());
             }
@@ -842,7 +883,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_COMMAND: {
             int id = LOWORD(wp);
             if (id == 1001) {
-                ShellExecuteW(nullptr, L"open", L"http://127.0.0.1:17777/control", nullptr, nullptr, SW_SHOWNORMAL);
+                wchar_t url[128];
+                _snwprintf(url, 127, L"http://127.0.0.1:%d/control", g_proxyPort.load());
+                url[127] = 0;
+                ShellExecuteW(nullptr, L"open", url, nullptr, nullptr, SW_SHOWNORMAL);
             } else if (id == 1002) {
                 DestroyWindow(hwnd);
             } else if (id == 1003) {

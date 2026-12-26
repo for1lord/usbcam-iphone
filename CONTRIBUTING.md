@@ -10,7 +10,7 @@
 - версию Windows и модель/версию iOS iPhone;
 - приложение, где воспроизводится проблема (OBS, Zoom, Discord, Chrome и т. д.);
 - шаги воспроизведения и ожидаемое поведение;
-- вывод `http://127.0.0.1:17777/params` и текст статуса из окна `USBCamPC.exe`;
+- вывод `http://127.0.0.1:17777/params` (или адрес с фактическим портом из окна) и текст статуса из окна `USBCamPC.exe`;
 - для OBS — последний лог из `%APPDATA%\obs-studio\logs\`.
 
 ## Pull requests
@@ -25,13 +25,13 @@
 ## Сборка и проверка
 
 ```powershell
-# PC
+# PC (clang++ должен быть в PATH или передан через -Clang)
 cd pc
-powershell -ExecutionPolicy Bypass -File .\build.ps1 -Clang "C:\path\to\llvm-mingw\bin\clang++.exe"
+powershell -ExecutionPolicy Bypass -File .\build.ps1
 
-# iPhone (нужен iOS SDK)
+# iPhone (нужен iOS SDK; ищется автоматически или передаётся через -Sdk)
 cd ..\iphone
-powershell -ExecutionPolicy Bypass -File .\build.ps1 -Clang "C:\path\to\llvm-mingw\bin\clang.exe" -Sdk "C:\path\to\iPhoneOS16.5.sdk"
+powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
 Проверьте импорты PC-файлов через `llvm-objdump -p`: должны быть только системные DLL Windows.

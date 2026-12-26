@@ -1,7 +1,7 @@
 param(
     [string]$Clang = "clang++",
     [string]$IosClang = "clang",
-    [string]$Sdk = (Join-Path $PSScriptRoot "..\sdk\iPhoneOS16.5.sdk"),
+    [string]$Sdk = "",
     [string]$OutDir = (Join-Path $PSScriptRoot "..\dist")
 )
 
@@ -10,11 +10,12 @@ $root = Split-Path -Parent $PSScriptRoot
 
 & (Join-Path $PSScriptRoot "check-version.ps1")
 
+$version = (Get-Content (Join-Path $root "VERSION") -Raw).Trim()
 $plist = Get-Content (Join-Path $root "iphone\Info.plist") -Raw
-if ($plist -notmatch '<key>CFBundleShortVersionString</key>\s*<string>([^<]+)</string>') {
-    throw "CFBundleShortVersionString not found"
+if ($plist -notmatch '<key>CFBundleExecutable</key>\s*<string>([^<]+)</string>') {
+    throw "CFBundleExecutable not found in iphone\Info.plist"
 }
-$version = $Matches[1]
+$appName = $Matches[1]
 
 & (Join-Path $root "pc\build.ps1") -Clang $Clang -OutDir $OutDir
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -26,7 +27,7 @@ Remove-Item $zip -ErrorAction SilentlyContinue
 $files = @(
     (Join-Path $OutDir "USBCamPC.exe"),
     (Join-Path $OutDir "USBCamVirtualCam.dll"),
-    (Join-Path $OutDir "USBCam.ipa"),
+    (Join-Path $OutDir "$appName.ipa"),
     (Join-Path $OutDir "README.txt")
 )
 foreach ($file in $files) {

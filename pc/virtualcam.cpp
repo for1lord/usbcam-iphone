@@ -717,7 +717,7 @@ bool CamFilter::ReadFrame(std::vector<uint8_t> &out, int &sw, int &sh) {
         LONG64 s1 = *(volatile LONG64 *)&m_hdr->seq; MemoryBarrier();
         if (s1 == 0 || (s1 & 1)) { if (attempt >= 2) SwitchToThread(); continue; }
         int w = m_hdr->width, h = m_hdr->height;
-        if (w <= 0 || h <= 0 || w > USBCAM_MAX_W || h > USBCAM_MAX_H) { if (attempt >= 2) SwitchToThread(); continue; }
+        if (w <= 0 || h <= 0 || w > USBCAM_MAX_DIM || h > USBCAM_MAX_DIM || (size_t)w * h > USBCAM_MAX_PIXELS) { if (attempt >= 2) SwitchToThread(); continue; }
         size_t bytes = (size_t)w * h * 3;
         out.resize(bytes);
         memcpy(out.data(), px, bytes);

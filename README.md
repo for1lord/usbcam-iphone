@@ -43,7 +43,7 @@
 ## Состав
 
 - **iPhone-приложение `USBCam`** (Objective-C, iOS 15+, arm64). Захватывает камеру, кодирует H.264 и отдаёт HTTP/MJPEG на `127.0.0.1:7777`. Поток автоматически поворачивается под ориентацию iPhone (портрет, перевёрнутый портрет, оба ландшафта). Если телефон лежит горизонтально (`FaceUp`/`FaceDown`), используется последний поворот или ручной выбор `0/90/180/270°` кнопкой в приложении и в веб-панели.
-- **PC-программа `USBCamPC.exe`** (C++17, без сторонних библиотек). Общается с usbmuxd, забирает H.264-поток, декодирует через Media Foundation, конвертирует NV12 → RGB24 и пишет кадры в общую память. Локальный HTTP-прокси `http://127.0.0.1:17777/control` открывает панель управления камерой.
+- **PC-программа `USBCamPC.exe`** (C++17, без сторонних библиотек). Общается с usbmuxd, забирает H.264-поток, декодирует через Media Foundation, конвертирует NV12 → RGB24 и пишет кадры в общую память. Если H.264-декодер Media Foundation недоступен (например, Windows N), автоматически переключается на MJPEG `/stream`. Локальный HTTP-прокси на `127.0.0.1:17777` (или ближайшем свободном порту) открывает панель управления камерой.
 - **DirectShow-фильтр `USBCamVirtualCam.dll`**. Регистрируется в профиле пользователя (`HKCU\Software\Classes`) при запуске `USBCamPC.exe`, без прав администратора. Отдаёт RGB32 640×480, 1280×720, 1920×1080, а также вертикальные 720×1280 и 1080×1920 при 60 fps.
 
 ## Требования
@@ -70,14 +70,14 @@
 2. Откройте `USBCam` на iPhone. Приложение должно оставаться на экране.
 3. Запустите `USBCamPC.exe` и при необходимости установите `USBCam.ipa` через Sideloadly.
 4. Выберите камеру **«USB Cam (iPhone)»** в нужной программе.
-5. Кнопка **Open settings** в окне `USBCamPC.exe` или адрес `http://127.0.0.1:17777/control` открывает панель управления.
+5. Кнопка **Open settings** в окне `USBCamPC.exe` открывает панель управления. Адрес по умолчанию — `http://127.0.0.1:17777/control`; если порт занят, программа берёт свободный и показывает актуальный адрес в окне и в диагностике.
 6. Кнопки **Autostart** и **Diagnostics** включают автозапуск с Windows и копируют диагностику в буфер обмена. При сворачивании окно уходит в трей.
 
 ## Управление и HTTP API
 
-Приложение iPhone слушает `127.0.0.1:7777` внутри устройства; через usbmuxd порт доступен только по USB. PC-программа проксирует панель на `127.0.0.1:17777`.
+Приложение iPhone слушает `127.0.0.1:7777` внутри устройства; через usbmuxd порт доступен только по USB. PC-программа проксирует панель на `127.0.0.1:17777`, а при занятом порте — на свободный loopback-порт (фактический адрес виден в окне `USBCamPC.exe`).
 
-Прокси принимает только `GET`, проверяет `Host` (`127.0.0.1:17777` или `localhost:17777`), отклоняет cross-site запросы и требует сессионную cookie `usbcam_session`. Она выдаётся автоматически при открытии `/control`. Сторонние скрипты должны сначала получить cookie на `/control`.
+Прокси принимает только `GET`, проверяет `Host` (`127.0.0.1` или `localhost` с фактическим портом), отклоняет cross-site запросы и требует сессионную cookie `usbcam_session`. Она выдаётся автоматически при открытии `/control`. Сторонние скрипты должны сначала получить cookie на `/control`.
 
 | Запрос | Назначение |
 | --- | --- |
@@ -107,29 +107,23 @@
 
 ```powershell
 cd pc
-powershell -ExecutionPolicy Bypass -File .\build.ps1 -Clang "C:\path\to\llvm-mingw\bin\clang++.exe"
+powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-Результат: `dist\USBCamPC.exe`, `dist\USBCamVirtualCam.dll`.
+Если `clang++` не в `PATH`, укажите компилятор: `-Clang <path-to-clang++>`.
 
-Ручные команды:
-
-```powershell
-clang++ --target=x86_64-w64-windows-gnu -std=c++17 -O2 -mwindows -static -o USBCamPC.exe USBCamPC.cpp `
-  -lws2_32 -lgdiplus -lshlwapi -lole32 -luser32 -lgdi32 -ladvapi32 -lshell32 -lbcrypt `
-  -lmfplat -lmfuuid -lwmcodecdspuuid -lstrmiids -lmf
-clang++ --target=x86_64-w64-windows-gnu -std=c++17 -O2 -shared -static -o USBCamVirtualCam.dll virtualcam.cpp `
-  -lstrmiids -lole32 -loleaut32 -luuid -ladvapi32
-```
+Результат: `dist\USBCamPC.exe`, `dist\USBCamVirtualCam.dll`. Скрипт берёт версию из `VERSION`, генерирует `dist\usbcam_version.h` и собирает статически, без сторонних DLL.
 
 ### iPhone
 
-Нужен iOS SDK (например, из Theos / Xcode; в репозиторий SDK не входит). Положите SDK в `sdk\iPhoneOS16.5.sdk` или укажите путь через `-Sdk`.
+Нужен iOS SDK (например, из Theos / Xcode; в репозиторий SDK не входит). `build.ps1` сам ищет SDK в `-Sdk`, переменной `IOS_SDK`, `THEOS\sdks`, папке `sdk\iPhoneOS*.sdk` и через `xcrun`. Минимальная версия iOS и имя приложения берутся из `Info.plist`.
 
 ```powershell
 cd iphone
-powershell -ExecutionPolicy Bypass -File .\build.ps1 -Clang "C:\path\to\llvm-mingw\bin\clang.exe" -Sdk "C:\path\to\iPhoneOS16.5.sdk"
+powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
+
+Если `clang` не в `PATH`, укажите `-Clang <path-to-clang>`.
 
 Результат: `dist\USBCam.ipa` (arm64, неподписанный). Установка — через Sideloadly.
 
@@ -139,6 +133,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Clang "C:\path\to\llvm-min
 clang++ --target=x86_64-w64-windows-gnu -std=c++17 -O2 -o test_h264dec.exe test_h264dec.cpp `
   -lmfplat -lmfuuid -lwmcodecdspuuid -lstrmiids -lole32
 # на вход подаётся Annex B H.264 с AUD и без B-кадров (например, x264 -bf 0 -x264-params aud=1)
+# ширина и высота обязательны; если в Windows нет H.264 MFT (Windows N), тест печатает SKIP и выходит с кодом 0
 .\test_h264dec.exe stream.264 frame.ppm 608 1080
 ```
 
@@ -146,7 +141,7 @@ clang++ --target=x86_64-w64-windows-gnu -std=c++17 -O2 -o test_h264dec.exe test_
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\tools\check-version.ps1
-powershell -ExecutionPolicy Bypass -File .\tools\package.ps1 -Clang "C:\path\to\clang++.exe" -IosClang "C:\path\to\clang.exe" -Sdk "C:\path\to\iPhoneOS16.5.sdk"
+powershell -ExecutionPolicy Bypass -File .\tools\package.ps1
 ```
 
 `package.ps1` собирает exe, DLL и IPA, кладёт их в `dist\USBCam-vX.Y.Z.zip` и пишет рядом `.sha256`. CI в `.github/workflows/ci.yml` собирает PC-бинарники и прогоняет тест декодера.
@@ -154,6 +149,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\package.ps1 -Clang "C:\path\to\
 ## Структура репозитория
 
 ```text
+VERSION           единый источник версии для PC-сборки и проверки релиза
 iphone/
   main.m          приложение iPhone: захват, поворот, VideoToolbox, HTTP-сервер
   Info.plist      бандл и версия приложения
@@ -167,7 +163,7 @@ pc/
   build.ps1       статическая сборка exe и dll
   README.txt      краткая инструкция для архива релиза
 tools/
-  check-version.ps1  сверка версий Info.plist и CHANGELOG.md
+  check-version.ps1  сверка версий VERSION, Info.plist и CHANGELOG.md
   package.ps1        сборка zip-архива релиза и SHA256
 .github/workflows/
   ci.yml          сборка PC и тест H.264-декодера
@@ -181,7 +177,7 @@ tools/
 - **Низкий FPS или подлагивания.** Используйте последнюю версию PC-файлов: в v1.2.6 исправлена потеря 5 кадров на каждом ключевом кадре. Проверьте `fpsActual` в `/params` и статус окна `USBCamPC.exe`.
 - **Чёрный экран или обрыв.** Убедитесь, что приложение на iPhone открыто и не заблокировано; `USBCamPC.exe` переподключится автоматически.
 - **Windows не видит iPhone.** Проверьте кабель и службу Apple Mobile Device Service (iTunes / Apple Devices).
-- **`/params` или `/set` отвечают 403.** Откройте `http://127.0.0.1:17777/control` в браузере, чтобы получить сессионную cookie. Запросы с чужим `Host` или с чужого сайта отклоняются намеренно.
+- **`/params` или `/set` отвечают 403.** Откройте `http://127.0.0.1:17777/control` (или адрес из окна `USBCamPC.exe`) в браузере, чтобы получить сессионную cookie. Запросы с чужим `Host` или с чужого сайта отклоняются намеренно.
 
 ## Ограничения
 

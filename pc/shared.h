@@ -2,9 +2,10 @@
 #include <stdint.h>
 
 #define USBCAM_SHARED_NAME L"Local\\USBCamFrameBuffer"
-#define USBCAM_MAX_W 4096
-#define USBCAM_MAX_H 2160
-#define USBCAM_FRAME_BYTES (USBCAM_MAX_W * USBCAM_MAX_H * 3)
+// Max dimension supports both landscape 4K (3840x2160) and portrait 4K (2160x3840).
+#define USBCAM_MAX_DIM 4096
+#define USBCAM_MAX_PIXELS (4096 * 2160)
+#define USBCAM_FRAME_BYTES (USBCAM_MAX_PIXELS * 3)
 
 #pragma pack(push, 1)
 struct USBCamSharedHeader {

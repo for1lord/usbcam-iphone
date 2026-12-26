@@ -38,6 +38,8 @@ Tested on iPhone 11 (`iPhone12,1`, iOS 18.7.1) and Windows 10 22H2 x64.
 Get the single release archive `USBCam-vX.Y.Z.zip` from [Releases](../../releases):
 
 - `USBCamPC.exe` and `USBCamVirtualCam.dll` — put both in one folder and run `USBCamPC.exe`.
+- `USBCamPC.exe` falls back to MJPEG `/stream` automatically when the Media Foundation H.264 decoder is unavailable (for example on Windows N).
+- The control proxy uses `127.0.0.1:17777`, or any free loopback port if it is busy; the actual address is shown in the window.
 - `USBCam.ipa` — unsigned package. Install it with Sideloadly using your own signing/Apple ID; this project never asks for or stores credentials.
 - `README.txt` — quick instructions.
 
@@ -69,19 +71,23 @@ Requires [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) with `clang++`/`cl
 
 ```powershell
 cd pc
-powershell -ExecutionPolicy Bypass -File .\build.ps1 -Clang "C:\path\to\llvm-mingw\bin\clang++.exe"
+powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
+
+If `clang++` is not on `PATH`, pass `-Clang <path-to-clang++>`.
 
 Output: `dist\USBCamPC.exe`, `dist\USBCamVirtualCam.dll`.
 
 ### iPhone
 
-Requires an iOS SDK (for example from Theos / Xcode; the SDK is not in this repository). Place it at `sdk\iPhoneOS16.5.sdk` or pass `-Sdk`.
+Requires an iOS SDK (for example from Theos / Xcode; the SDK is not in this repository). `build.ps1` searches `-Sdk`, `IOS_SDK`, `THEOS\sdks`, `sdk\iPhoneOS*.sdk` and `xcrun`. Minimum iOS version and app name come from `Info.plist`.
 
 ```powershell
 cd iphone
-powershell -ExecutionPolicy Bypass -File .\build.ps1 -Clang "C:\path\to\llvm-mingw\bin\clang.exe" -Sdk "C:\path\to\iPhoneOS16.5.sdk"
+powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
+
+If `clang` is not on `PATH`, pass `-Clang <path-to-clang>`.
 
 Output: `dist\USBCam.ipa` (arm64, unsigned). Install with Sideloadly.
 
@@ -89,7 +95,7 @@ Output: `dist\USBCam.ipa` (arm64, unsigned). Install with Sideloadly.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\tools\check-version.ps1
-powershell -ExecutionPolicy Bypass -File .\tools\package.ps1 -Clang "C:\path\to\clang++.exe" -IosClang "C:\path\to\clang.exe" -Sdk "C:\path\to\iPhoneOS16.5.sdk"
+powershell -ExecutionPolicy Bypass -File .\tools\package.ps1
 ```
 
 `package.ps1` builds the exe, DLL and IPA, creates `dist\USBCam-vX.Y.Z.zip` and writes a `.sha256` next to it. CI in `.github/workflows/ci.yml` builds the PC binaries and runs the decoder test.

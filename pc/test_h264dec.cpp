@@ -8,9 +8,10 @@
 
 // Test harness: input is an Annex B H.264 stream with AUD NAL units (x264 aud=1).
 int main(int argc, char **argv) {
-    if (argc < 3) { printf("usage: test_h264dec in.264 out.ppm [width height]\n"); return 2; }
-    int hintW = argc >= 5 ? atoi(argv[3]) : 608;
-    int hintH = argc >= 5 ? atoi(argv[4]) : 1080;
+    if (argc < 5) { printf("usage: test_h264dec in.264 out.ppm width height\n"); return 2; }
+    int hintW = atoi(argv[3]);
+    int hintH = atoi(argv[4]);
+    if (hintW <= 0 || hintH <= 0) { printf("invalid width/height\n"); return 2; }
     FILE *f = fopen(argv[1], "rb");
     if (!f) { printf("cannot open input\n"); return 1; }
     fseek(f, 0, SEEK_END);
@@ -21,6 +22,16 @@ int main(int argc, char **argv) {
     fclose(f);
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     MFStartup(MF_VERSION);
+
+    IMFTransform *probe = nullptr;
+    HRESULT probeHr = CoCreateInstance(CLSID_CMSH264DecoderMFT, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&probe));
+    if (FAILED(probeHr) || !probe) {
+        printf("SKIP: H.264 decoder MFT unavailable (hr=0x%08lx)\n", (unsigned long)probeHr);
+        MFShutdown();
+        CoUninitialize();
+        return 0;
+    }
+    probe->Release();
 
     H264Decoder dec;
     std::vector<uint8_t> rgb;
