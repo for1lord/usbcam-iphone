@@ -18,7 +18,7 @@ jobs:
         with:
           msystem: CLANG64
           update: true
-          install: mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-ffmpeg
+          install: mingw-w64-clang-x86_64-clang
 
       - name: Resolve toolchain
         id: toolchain
@@ -47,10 +47,5 @@ jobs:
 
       - name: Run H.264 decoder test
         run: |
-          $ffmpeg = Join-Path "${{ steps.toolchain.outputs.bin }}" "ffmpeg.exe"
-          & $ffmpeg -y -loglevel error -f lavfi `
-            -i "testsrc2=size=608x1080:rate=30" -t 2 -c:v libx264 -bf 0 -g 30 `
-            -x264-params aud=1 -pix_fmt yuv420p -f h264 test.264
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          .\test_h264dec.exe test.264 out.ppm 608 1080
+          .\test_h264dec.exe pc/testdata/test_608x1080.264 out.ppm 608 1080
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

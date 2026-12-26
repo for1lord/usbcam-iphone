@@ -132,9 +132,9 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```powershell
 clang++ --target=x86_64-w64-windows-gnu -std=c++17 -O2 -o test_h264dec.exe test_h264dec.cpp `
   -lmfplat -lmfuuid -lwmcodecdspuuid -lstrmiids -lole32
-# на вход подаётся Annex B H.264 с AUD и без B-кадров (например, x264 -bf 0 -x264-params aud=1)
+# в репозитории уже есть тестовый Annex B H.264 (AUD, без B-кадров) и не нужен ffmpeg
 # ширина и высота обязательны; если в Windows нет H.264 MFT (Windows N), тест печатает SKIP и выходит с кодом 0
-.\test_h264dec.exe stream.264 frame.ppm 608 1080
+.\test_h264dec.exe testdata\test_608x1080.264 frame.ppm 608 1080
 ```
 
 Проверка версий и сборка архива релиза:
@@ -160,6 +160,7 @@ pc/
   virtualcam.cpp  DirectShow-фильтр виртуальной камеры
   shared.h        общий заголовок разделяемой памяти
   test_h264dec.cpp стенд проверки декодера
+  testdata/       тестовый H.264-поток 608x1080 для стенда
   build.ps1       статическая сборка exe и dll
   README.txt      краткая инструкция для архива релиза
 tools/

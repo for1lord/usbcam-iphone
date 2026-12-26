@@ -7,5 +7,6 @@ sdk/
 *.ppm
 *.png
 *.264
+!pc/testdata/*.264
 *.raw
 iphone/USBCam
