@@ -1,5 +1,5 @@
 #pragma once
-#define _WIN32_WINNT 0x0601
+#define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <mfapi.h>
 #include <mfidl.h>
@@ -12,6 +12,9 @@
 #include <string.h>
 #include <vector>
 #include <deque>
+#include <memory>
+#include "gpu_video.h"
+#include "rotation.h"
 
 struct H264NalRange {
     const uint8_t *data;
@@ -59,13 +62,25 @@ public:
         cropX = cropY = 0;
         initialized = false;
         pending.clear();
+        gpu.reset();
+        gpuActive = false;
     }
 
     bool IsOpen() const { return initialized && mft != nullptr; }
     int Width() const { return width; }
     int Height() const { return height; }
 
-    bool Init(const uint8_t *payload, size_t len, int hintW, int hintH, int hintFps = 30) {
+    bool Init(const uint8_t *payload, size_t len, int hintW, int hintH, int hintFps = 30, bool accelerate = true) {
+        return Start(payload, len, hintW, hintH, hintFps, accelerate) ||
+            (accelerate && Start(payload, len, hintW, hintH, hintFps, false));
+    }
+
+    bool UsingGpu() const { return gpuActive; }
+    bool Attached() const { return gpu != nullptr; }
+    void SetTurn(int value) { turn = value & 3; }
+
+private:
+    bool Start(const uint8_t *payload, size_t len, int hintW, int hintH, int hintFps, bool accelerate) {
         Close();
         if (!payload || len < 8 || hintW <= 0 || hintH <= 0 || hintW > 8192 || hintH > 8192) return false;
         if (hintFps < 1 || hintFps > 240) hintFps = 30;
@@ -85,6 +100,10 @@ public:
         HRESULT hr = CoCreateInstance(CLSID_CMSH264DecoderMFT, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&mft));
         if (FAILED(hr) || !mft) { mft = nullptr; return false; }
 
+        if (accelerate) {
+            gpu = std::make_unique<GpuVideo>();
+            if (!gpu->attach(mft)) { Close(); return false; }
+        }
         IMFMediaType *in = nullptr;
         if (FAILED(MFCreateMediaType(&in)) || !in) { Close(); return false; }
         in->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
@@ -121,6 +140,7 @@ public:
         return true;
     }
 
+public:
     // Feed one Annex B access unit. Returns true when a decoded RGB24 frame is ready.
     bool Decode(const uint8_t *data, size_t len, int64_t ptsMs, std::vector<uint8_t> &outRgb, int &outW, int &outH) {
         outW = outH = 0;
@@ -144,6 +164,10 @@ public:
     }
 
 private:
+    std::unique_ptr<GpuVideo> gpu;
+    bool gpuActive = false;
+    int turn = 0;
+    std::vector<uint8_t> scratch;
     IMFTransform *mft = nullptr;
     int width = 0, height = 0;   // visible cropped size
     int frameW = 0, frameH = 0;  // coded size returned by the decoder
@@ -249,7 +273,8 @@ private:
     bool PopQueued(std::vector<uint8_t> &outRgb, int &outW, int &outH) {
         if (pending.empty()) return false;
         QueuedFrame &f = pending.front();
-        outRgb = f.data;
+        outRgb.swap(f.data);
+        if (rgb.empty()) rgb.swap(f.data);
         outW = f.w;
         outH = f.h;
         pending.pop_front();
@@ -296,11 +321,15 @@ private:
                 break;
             }
             if (odb.pSample) {
-                if (ConvertNv12(odb.pSample)) {
+                gpuActive = gpu && gpu->convert(odb.pSample, width, height, cropX, cropY, turn, rgb);
+                if (gpuActive || ConvertNv12(odb.pSample)) {
+                    int w = width, h = height;
+                    if (!gpuActive) RotateRgb(rgb, w, h, turn, scratch);
+                    else if (turn & 1) std::swap(w, h);
                     // Bound queued output so a slow consumer cannot grow latency without limit.
                     // Keep room for the 6-frame IDR batch from the Media Foundation decoder.
                     while (pending.size() >= 12) pending.pop_front();
-                    pending.push_back({rgb, width, height});
+                    pending.push_back({std::move(rgb), w, h});
                 }
                 odb.pSample->Release();
             } else if (allocated) {

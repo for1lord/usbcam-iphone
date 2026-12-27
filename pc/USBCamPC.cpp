@@ -1,4 +1,4 @@
-#define _WIN32_WINNT 0x0601
+#define _WIN32_WINNT 0x0A00
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -6,6 +6,7 @@
 #include <gdiplus.h>
 #include <shlwapi.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <bcrypt.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -17,6 +18,8 @@
 #include <atomic>
 #include <chrono>
 #include "shared.h"
+#include "codec_policy.h"
+#include "frame_pacer.h"
 #include "h264dec.h"
 #if defined(__has_include)
 #  if __has_include("usbcam_version.h")
@@ -33,7 +36,26 @@ static const UINT kTrayMsg = WM_APP + 1;
 static const UINT kTrayId = 1;
 
 static std::mutex g_statusMutex;
+static bool g_liveStatus = false;
 static std::wstring g_status = L"Starting...";
+static std::atomic<int> g_turn{0};
+static std::wstring SettingsPath() {
+    wchar_t path[MAX_PATH];
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, path))) return {};
+    return std::wstring(path) + L"\\USBCam.ini";
+}
+
+static std::atomic<Codec> g_codec{Codec::Auto};
+static std::atomic<uint64_t> g_lastFrame{0}, g_retryAt{0};
+static std::atomic<unsigned> g_sessions{0}, g_failures{0}, g_noOutput{0};
+static std::atomic<uint64_t> g_maxGapMs{0};
+static std::wstring g_lastIssue = L"none";
+
+static void RecordIssue(const wchar_t *reason) {
+    std::lock_guard<std::mutex> lk(g_statusMutex);
+    g_lastIssue = reason;
+}
+
 static HANDLE g_map = nullptr;
 static uint8_t *g_view = nullptr;
 static std::atomic<bool> g_quit(false);
@@ -48,7 +70,7 @@ static HWND g_hwnd = nullptr;
 static HWND g_statusLabel = nullptr;
 static HFONT g_font = nullptr;
 
-static void SetStatus(const wchar_t *fmt, ...) {
+static void UpdateStatus(bool live, const wchar_t *fmt, ...) {
     wchar_t buf[512];
     va_list ap;
     va_start(ap, fmt);
@@ -57,6 +79,7 @@ static void SetStatus(const wchar_t *fmt, ...) {
     buf[511] = 0;
     std::lock_guard<std::mutex> lk(g_statusMutex);
     g_status = buf;
+    g_liveStatus = live;
 }
 
 static uint64_t NowMs() {
@@ -242,9 +265,9 @@ static void SharedClear() {
     InterlockedIncrement64(&h->seq);
 }
 
-static void SharedWriteFrame(const uint8_t *rgb, int w, int h) {
-    if (!g_view) return;
-    if (w <= 0 || h <= 0 || w > USBCAM_MAX_DIM || h > USBCAM_MAX_DIM || (size_t)w * h > USBCAM_MAX_PIXELS) return;
+static bool SharedWriteFrame(const uint8_t *rgb, int w, int h) {
+    if (!g_view) return false;
+    if (w <= 0 || h <= 0 || w > USBCAM_MAX_DIM || h > USBCAM_MAX_DIM || (size_t)w * h > USBCAM_MAX_PIXELS) return false;
     USBCamSharedHeader *sh = (USBCamSharedHeader *)g_view;
     uint8_t *px = g_view + sizeof(USBCamSharedHeader);
     InterlockedIncrement64(&sh->seq); // odd: writer active
@@ -255,6 +278,10 @@ static void SharedWriteFrame(const uint8_t *rgb, int w, int h) {
     memcpy(px, rgb, (size_t)w * h * 3);
     MemoryBarrier();
     InterlockedIncrement64(&sh->seq); // even: stable
+    uint64_t now = GetTickCount64();
+    uint64_t prev = g_lastFrame.exchange(now);
+    if (prev && now - prev > g_maxGapMs.load()) g_maxGapMs = now - prev;
+    return true;
 }
 
 // ---- JPEG decode via GDI+ ----
@@ -286,6 +313,8 @@ static bool DecodeJpeg(const uint8_t *data, size_t len, int &w, int &h, std::vec
             memcpy(rgb.data() + (size_t)y * w * 3, scan + (size_t)(h - 1 - y) * (-bd.Stride), (size_t)w * 3);
         }
     }
+    // GDI+ returns BGR24, while the shared buffer and shader use RGB24.
+    for (size_t i = 0; i < rgb.size(); i += 3) std::swap(rgb[i], rgb[i+2]);
     bmp->UnlockBits(&bd);
     delete bmp;
     return true;
@@ -308,28 +337,33 @@ static uint32_t ReadLE32(const uint8_t *p) {
 }
 
 static void StreamWorker() {
-    std::vector<uint8_t> rgb;
+    std::vector<uint8_t> rgb, scratch;
+    bool allowGpu = true;
     int fpsEstimate = 60;
-    bool preferMjpeg = false; // set when the Media Foundation H.264 decoder is unavailable
+    CodecPolicy policy;
+    HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     while (!g_quit) {
+        policy.select(g_codec.load());
+        g_retryAt = policy.retryAt;
         uint32_t id = 0;
         std::string serial;
         if (!UsbmuxGetDevice(id, serial)) {
             SharedClear();
-            SetStatus(L"Waiting for iPhone...\nConnect USB and open USBCam on iPhone.");
+            UpdateStatus(false, L"Waiting for iPhone...\nConnect USB and open USBCam on iPhone.");
             Sleep(500);
             continue;
         }
-        SetStatus(L"Connecting to %hs...", serial.c_str());
+        UpdateStatus(false, L"Connecting to %hs...", serial.c_str());
         SOCKET s = UsbmuxConnect(id, kDevicePort);
         if (s == INVALID_SOCKET) {
-            SetStatus(L"iPhone found. Open USBCam app on iPhone.");
+            UpdateStatus(false, L"iPhone found. Open USBCam app on iPhone.");
             Sleep(400);
             continue;
         }
         // Request H.264 first. Older USBCam builds ignore the path and answer with MJPEG.
         // If no H.264 MFT is installed (e.g. Windows N), fall back to full MJPEG via /stream.
-        std::string req = std::string("GET ") + (preferMjpeg ? "/stream" : "/h264") +
+        bool requestedMjpeg = policy.useMjpeg(NowMs());
+        std::string req = std::string("GET ") + (requestedMjpeg ? "/stream" : "/h264") +
             " HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nConnection: close\r\n\r\n";
         if (!SendAll(s, req.data(), req.size())) { closesocket(s); Sleep(300); continue; }
         std::string buf;
@@ -341,9 +375,10 @@ static void StreamWorker() {
             if (!RecvInto(s, buf, buf.size() + 1)) break;
         }
         if (respEnd == std::string::npos) {
+            RecordIssue(L"Stream header missing or timed out");
             closesocket(s);
             SharedClear();
-            SetStatus(L"iPhone stream closed. Reconnecting...");
+            UpdateStatus(false, L"iPhone stream closed. Reconnecting...");
             Sleep(150);
             continue;
         }
@@ -351,23 +386,55 @@ static void StreamWorker() {
         buf.erase(0, respEnd + 4);
         bool h264Mode = respHdr.find("application/x-usbcam-h264") != std::string::npos;
 
-        uint64_t fpsStart = NowMs();
-        int fpsFrames = 0;
+        FramePacer pacer(SharedWriteFrame);
+        ++g_sessions;
+        uint64_t fpsStart = NowMs(), lastOutput = fpsStart, bytes = 0;
+        uint64_t publishedStart = pacer.published();
         int lastW = 0, lastH = 0;
-        auto reportFps = [&](const wchar_t *mode) {
+        double decodeMs = 0;
+        unsigned packets = 0;
+        const wchar_t *issue = nullptr;
+        bool gpuActive = false;
+        bool retryCpu = false;
+        auto publish = [&](int w, int h) {
+            pacer.submit(rgb, w, h);
+            lastW = w;
+            lastH = h;
+            lastOutput = NowMs();
+            if (h264Mode) {
+                policy.recovered();
+                g_retryAt = 0;
+            }
+        };
+        auto report = [&](size_t size, std::chrono::steady_clock::time_point start, bool output) {
+            decodeMs += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count();
+            ++packets;
+            bytes += size;
+            if (!output) ++g_noOutput;
             uint64_t now = NowMs();
+            if (!issue && now - lastOutput >= 2000)
+                issue = h264Mode ? L"No H.264 output for 2 s" : L"No MJPEG output for 2 s";
             if (now - fpsStart >= 1000) {
-                int fps = (int)(fpsFrames * 1000 / (now - fpsStart));
+                uint64_t publishedNow = pacer.published();
+                int fps = (int)((publishedNow - publishedStart) * 1000 / (now - fpsStart));
                 if (fps >= 1 && fps <= 240) fpsEstimate = fps;
-                SetStatus(L"Live: %dx%d, %d fps (%ls)\nCamera: \"USB Cam (iPhone)\"\nSettings: http://127.0.0.1:%d/control", lastW, lastH, fps, mode, g_proxyPort.load());
+                const wchar_t *mode = h264Mode ? (gpuActive ? L"H.264 GPU" : L"H.264 CPU") :
+                    (policy.mode == Codec::Mjpeg ? L"MJPEG" : L"MJPEG fallback");
+                UpdateStatus(true, L"%dx%d, %d fps (%ls)\n%.2f Mbps | Decode + publish: %.2f ms/packet\n"
+                          L"Camera: \"USB Cam (iPhone)\"\nSettings: http://127.0.0.1:%d/control",
+                          lastW, lastH, fps, mode, bytes * 0.008 / (now - fpsStart),
+                          decodeMs / packets, g_proxyPort.load());
                 fpsStart = now;
-                fpsFrames = 0;
+                publishedStart = publishedNow;
+                bytes = packets = 0;
+                decodeMs = 0;
             }
         };
 
         if (h264Mode) {
             H264Decoder dec;
-            while (!g_quit) {
+            while (!g_quit && !issue && g_codec.load() == policy.mode) {
                 if (buf.size() < 20) {
                     if (!RecvInto(s, buf, buf.size() + 1)) break;
                     continue;
@@ -385,28 +452,44 @@ static void StreamWorker() {
                     continue;
                 }
                 const uint8_t *payload = (const uint8_t *)buf.data() + 20;
+                auto start = std::chrono::steady_clock::now();
                 bool key = (flags & 1) != 0;
                 if (dec.IsOpen() && (pw != (uint32_t)dec.Width() || ph != (uint32_t)dec.Height())) dec.Close();
                 if (!dec.IsOpen() && key) {
-                    if (!dec.Init(payload, pktLen, (int)pw, (int)ph, fpsEstimate)) {
-                        // No usable H.264 decoder MFT: switch to the MJPEG path on reconnect.
-                        preferMjpeg = true;
+                    if (!dec.Init(payload, pktLen, (int)pw, (int)ph, fpsEstimate, allowGpu)) {
+                        issue = L"H.264 initialization failed";
                         break;
                     }
                 }
-                if (dec.IsOpen()) {
-                    int outW = 0, outH = 0;
-                    if (dec.Decode(payload, pktLen, (int64_t)NowMs(), rgb, outW, outH)) {
-                        SharedWriteFrame(rgb.data(), outW, outH);
-                        lastW = outW; lastH = outH;
-                        fpsFrames++;
-                    }
+                int outW = 0, outH = 0;
+                dec.SetTurn(g_turn.load());
+                bool output = dec.IsOpen() && dec.Decode(payload, pktLen, (int64_t)NowMs(), rgb, outW, outH);
+                gpuActive = dec.UsingGpu();
+                if (output) publish(outW, outH);
+                report(pktLen, start, output);
+                if (issue && dec.Attached() && g_view) {
+                    allowGpu = false;
+                    retryCpu = true;
+                    issue = L"GPU stalled, retrying H.264 on CPU";
                 }
                 buf.erase(0, need);
-                reportFps(L"H.264");
             }
+        } else if (policy.mode == Codec::H264) {
+            issue = L"iPhone did not provide H.264";
         } else {
-            while (!g_quit) {
+            while (!g_quit && !issue && g_codec.load() == policy.mode) {
+                if (requestedMjpeg && !policy.useMjpeg(NowMs())) {
+                    // Keep a working MJPEG stream alive on machines without the decoder.
+                    IMFTransform *probe = nullptr;
+                    if (SUCCEEDED(CoCreateInstance(CLSID_CMSH264DecoderMFT, nullptr,
+                            CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&probe))) && probe) {
+                        probe->Release();
+                        break;
+                    }
+                    policy.failed(NowMs());
+                    g_retryAt = policy.retryAt;
+                    RecordIssue(L"H.264 decoder unavailable");
+                }
                 size_t hdrEnd = buf.find("\r\n\r\n");
                 if (hdrEnd == std::string::npos) {
                     if (buf.size() > 65536) break;
@@ -426,20 +509,34 @@ static void StreamWorker() {
                 if (!RecvInto(s, buf, bodyStart + contentLen)) break;
                 const uint8_t *jpg = (const uint8_t *)buf.data() + bodyStart;
                 int w = 0, h = 0;
-                if (DecodeJpeg(jpg, contentLen, w, h, rgb)) {
-                    SharedWriteFrame(rgb.data(), w, h);
-                    lastW = w; lastH = h;
-                    fpsFrames++;
+                auto start = std::chrono::steady_clock::now();
+                bool output = DecodeJpeg(jpg, contentLen, w, h, rgb);
+                if (output) {
+                    RotateRgb(rgb, w, h, g_turn.load(), scratch);
+                    publish(w, h);
                 }
+                report(contentLen, start, output);
                 buf.erase(0, bodyStart + contentLen);
-                reportFps(L"MJPEG fallback");
             }
         }
+        if (issue) {
+            ++g_failures;
+            RecordIssue(issue);
+            if (h264Mode && g_view && !retryCpu) {
+                policy.failed(NowMs());
+                g_retryAt = policy.retryAt;
+            }
+        } else if (!g_quit && g_codec.load() == policy.mode &&
+                   !(requestedMjpeg && !policy.useMjpeg(NowMs()))) {
+            RecordIssue(L"Stream interrupted or timed out");
+        }
+        pacer.stop();
         closesocket(s);
         SharedClear();
-        SetStatus(L"iPhone stream closed. Reconnecting...");
-        Sleep(150);
+        UpdateStatus(false, L"%ls. Reconnecting...", issue ? issue : L"Stream closed");
+        Sleep(issue && policy.mode == Codec::H264 ? 1000 : 150);
     }
+    if (SUCCEEDED(com)) CoUninitialize();
 }
 
 // ---- local HTTP proxy to device port 7777 ----
@@ -758,10 +855,11 @@ static std::wstring BuildDiagnostics() {
     size_t slash = dll.find_last_of(L'\\');
     if (slash != std::wstring::npos) dll = dll.substr(0, slash + 1);
     dll += L"USBCamVirtualCam.dll";
-    std::wstring status;
+    std::wstring status, lastIssue;
     {
         std::lock_guard<std::mutex> lk(g_statusMutex);
         status = g_status;
+        lastIssue = g_lastIssue;
     }
     int sw = 0, sh = 0;
     if (g_view) {
@@ -769,13 +867,19 @@ static std::wstring BuildDiagnostics() {
         sw = h->width;
         sh = h->height;
     }
+    uint64_t last = g_lastFrame.load(), retry = g_retryAt.load(), now = NowMs();
+    std::wstring age = last ? std::to_wstring(GetTickCount64() - last) + L" ms" : L"none";
+    std::wstring wait = retry > now ? std::to_wstring((retry - now + 999)/1000) + L" s" : L"none";
     wchar_t buf[2048];
     _snwprintf(buf, 2047,
         L"USBCam PC diagnostics\r\nVersion: %ls\r\nStatus: %ls\r\nProxy 127.0.0.1:%d: %ls\r\n"
-        L"Filter registration: %ls\r\nAutostart: %ls\r\nShared frame: %dx%d\r\nExe: %ls\r\nDLL: %ls",
+        L"Filter registration: %ls\r\nAutostart: %ls\r\nShared frame: %dx%d | Mount: %d deg CW\r\n"
+        L"Last published frame age: %ls | Max gap: %llu ms\r\nStream sessions: %u | Failures: %u\r\n"
+        L"Packets without immediate output: %u\r\nLast issue: %ls\r\nH.264 retry in: %ls\r\nExe: %ls\r\nDLL: %ls",
         USBCAM_VERSION, status.c_str(), g_proxyPort.load(), g_proxyOk ? L"OK" : L"FAILED",
         g_filterOk ? L"OK" : L"FAILED", IsAutostartEnabled() ? L"on" : L"off",
-        sw, sh, exe, dll.c_str());
+        sw, sh, g_turn.load()*90, age.c_str(), (unsigned long long)g_maxGapMs.load(), g_sessions.load(), g_failures.load(), g_noOutput.load(),
+        lastIssue.c_str(), wait.c_str(), exe, dll.c_str());
     buf[2047] = 0;
     return buf;
 }
@@ -847,6 +951,26 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             CreateWindowW(L"BUTTON", L"Exit", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 154, 156, 80, 32, hwnd, (HMENU)1002, nullptr, nullptr);
             CreateWindowW(L"BUTTON", L"Autostart: off", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 14, 198, 140, 30, hwnd, (HMENU)1003, nullptr, nullptr);
             CreateWindowW(L"BUTTON", L"Diagnostics", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 164, 198, 100, 30, hwnd, (HMENU)1004, nullptr, nullptr);
+            HWND label = CreateWindowW(L"STATIC", L"Codec", WS_CHILD | WS_VISIBLE,
+                280, 161, 52, 24, hwnd, nullptr, nullptr, nullptr);
+            HWND codec = CreateWindowW(L"COMBOBOX", nullptr, WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
+                334, 157, 94, 120, hwnd, (HMENU)1005, nullptr, nullptr);
+            SendMessageW(label, WM_SETFONT, (WPARAM)g_font, TRUE);
+            SendMessageW(codec, WM_SETFONT, (WPARAM)g_font, TRUE);
+            for (auto name : {L"Auto", L"H.264", L"MJPEG"})
+                SendMessageW(codec, CB_ADDSTRING, 0, (LPARAM)name);
+            SendMessageW(codec, CB_SETCURSEL, (WPARAM)g_codec.load(), 0);
+            HWND mount = CreateWindowW(L"STATIC", L"Mount", WS_CHILD | WS_VISIBLE,
+                280, 203, 54, 24, hwnd, nullptr, nullptr, nullptr);
+            HWND angle = CreateWindowW(L"COMBOBOX", nullptr, WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
+                334, 199, 94, 150, hwnd, (HMENU)1006, nullptr, nullptr);
+            SendMessageW(mount, WM_SETFONT, (WPARAM)g_font, TRUE);
+            SendMessageW(angle, WM_SETFONT, (WPARAM)g_font, TRUE);
+            for (auto name : {L"0°", L"90° CW", L"180°", L"90° CCW"})
+                SendMessageW(angle, CB_ADDSTRING, 0, (LPARAM)name);
+            std::wstring ini = SettingsPath();
+            if (!ini.empty()) g_turn = GetPrivateProfileIntW(L"Video", L"MountQuarterTurns", 0, ini.c_str()) & 3;
+            SendMessageW(angle, CB_SETCURSEL, g_turn.load(), 0);
             SetDlgItemTextW(hwnd, 1003, IsAutostartEnabled() ? L"Autostart: on" : L"Autostart: off");
             SetTimer(hwnd, 1, 500, nullptr);
             return 0;
@@ -854,10 +978,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_TIMER: {
             if (g_statusLabel) {
                 std::wstring text;
+                bool live;
                 {
                     std::lock_guard<std::mutex> lk(g_statusMutex);
                     text = g_status;
+                    live = g_liveStatus;
                 }
+                uint64_t retry = g_retryAt.load(), now = NowMs();
+                if (retry > now && g_codec == Codec::Auto)
+                    text += L"\nH.264 retry in " + std::to_wstring((retry - now + 999)/1000) + L" s";
+                uint64_t last = g_lastFrame.load();
+                if (last && GetTickCount64() - last >= 1000 && live)
+                    text = L"No new frames. Waiting for stream recovery...";
                 if (!g_proxyOk) text = L"WARNING: local control server is unavailable.\r\n" + text;
                 if (!g_filterOk) text = L"ERROR: USBCamVirtualCam.dll missing or registration failed.\r\n" + text;
                 SetWindowTextW(g_statusLabel, text.c_str());
@@ -893,6 +1025,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 bool enable = !IsAutostartEnabled();
                 if (SetAutostart(enable)) SetDlgItemTextW(hwnd, 1003, enable ? L"Autostart: on" : L"Autostart: off");
                 else MessageBoxW(hwnd, L"Failed to update the Windows autostart registry key.", L"USBCam PC", MB_ICONWARNING);
+            } else if (id == 1005 && HIWORD(wp) == CBN_SELCHANGE) {
+                LRESULT choice = SendDlgItemMessageW(hwnd, 1005, CB_GETCURSEL, 0, 0);
+                if (choice >= 0 && choice <= 2) g_codec = static_cast<Codec>(choice);
+            } else if (id == 1006 && HIWORD(wp) == CBN_SELCHANGE) {
+                LRESULT choice = SendDlgItemMessageW(hwnd, 1006, CB_GETCURSEL, 0, 0);
+                if (choice >= 0 && choice <= 3) {
+                    g_turn = (int)choice;
+                    std::wstring ini = SettingsPath();
+                    if (ini.empty() || !WritePrivateProfileStringW(L"Video", L"MountQuarterTurns",
+                            std::to_wstring(choice).c_str(), ini.c_str()))
+                        MessageBoxW(hwnd, L"Could not save mount angle.", L"USBCam PC", MB_ICONWARNING);
+                }
             } else if (id == 1004) {
                 std::wstring diag = BuildDiagnostics();
                 CopyToClipboard(hwnd, diag);
@@ -941,7 +1085,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
     wc.lpszClassName = L"USBCamPCWindow";
     RegisterClassW(&wc);
-    g_hwnd = CreateWindowW(L"USBCamPCWindow", L"USBCam PC", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+    g_hwnd = CreateWindowW(L"USBCamPCWindow", L"USBCam PC " USBCAM_VERSION, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, 460, 280, nullptr, nullptr, inst, nullptr);
     ShowWindow(g_hwnd, SW_SHOW);
     UpdateWindow(g_hwnd);

@@ -1,5 +1,6 @@
 #define _WIN32_WINNT 0x0601
 #include <windows.h>
+#include <timeapi.h>
 #include <objbase.h>
 #include <dshow.h>
 #include <strmif.h>
@@ -15,7 +16,7 @@
 #include <atomic>
 #include <thread>
 #include <mutex>
-#include "shared.h"
+#include "frame_reader.h"
 
 static const GUID kFilterClsid = {0x7c3e4b61, 0x9a2d, 0x4e8f, {0x9b, 0x11, 0x2a, 0x5c, 0x7d, 0xe0, 0x1f, 0x42}};
 static const GUID kVideoInputCategory = {0x860bb310, 0x5d01, 0x11d0, {0xbd, 0x3b, 0x00, 0xa0, 0xc9, 0x11, 0xce, 0x86}};
@@ -179,7 +180,6 @@ private:
 
     void OpenShared();
     void CloseShared();
-    bool ReadFrame(std::vector<uint8_t> &out, int &sw, int &sh);
     void Render(int tw, int th, const GUID &subtype, uint8_t *out, const std::vector<uint8_t> &src, int sw, int sh);
     void Worker();
     void StartWorker();
@@ -709,31 +709,42 @@ void CamFilter::CloseShared() {
     m_hdr = nullptr;
 }
 
-bool CamFilter::ReadFrame(std::vector<uint8_t> &out, int &sw, int &sh) {
-    if (!m_view) OpenShared();
-    if (!m_view) return false;
-    const uint8_t *px = m_view + sizeof(USBCamSharedHeader);
-    for (int attempt = 0; attempt < 16; attempt++) {
-        LONG64 s1 = *(volatile LONG64 *)&m_hdr->seq; MemoryBarrier();
-        if (s1 == 0 || (s1 & 1)) { if (attempt >= 2) SwitchToThread(); continue; }
-        int w = m_hdr->width, h = m_hdr->height;
-        if (w <= 0 || h <= 0 || w > USBCAM_MAX_DIM || h > USBCAM_MAX_DIM || (size_t)w * h > USBCAM_MAX_PIXELS) { if (attempt >= 2) SwitchToThread(); continue; }
-        size_t bytes = (size_t)w * h * 3;
-        out.resize(bytes);
-        memcpy(out.data(), px, bytes);
-        MemoryBarrier();
-        LONG64 s2 = *(volatile LONG64 *)&m_hdr->seq;
-        if (s1 == s2) { sw = w; sh = h; return true; }
-        // Writer updated the frame during the copy: yield briefly and retry instead of Sleep(1).
-        if (attempt >= 1) SwitchToThread();
+// Draw once per outage. DirectShow advertises top-down RGB32 only.
+static void DrawOffline(std::vector<uint8_t> &pixels, int w, int h) {
+    memset(pixels.data(), 0, pixels.size());
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = w;
+    info.bmiHeader.biHeight = -h;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    HDC dc = CreateCompatibleDC(nullptr);
+    if (!dc) return;
+    void *bits = nullptr;
+    HBITMAP image = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (image) {
+        auto old = SelectObject(dc, image);
+        RECT rect = {0, 0, w, h};
+        FillRect(dc, &rect, (HBRUSH)GetStockObject(BLACK_BRUSH));
+        HFONT font = CreateFontW(-(w < h ? w : h)/20, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, 0, L"Segoe UI");
+        auto prev = SelectObject(dc, font);
+        SetTextColor(dc, RGB(210, 216, 225));
+        SetBkMode(dc, TRANSPARENT);
+        DrawTextW(dc, L"USBCam   |   Reconnecting...", -1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        GdiFlush();
+        memcpy(pixels.data(), bits, pixels.size());
+        SelectObject(dc, prev);
+        DeleteObject(font);
+        SelectObject(dc, old);
+        DeleteObject(image);
     }
-    return false;
+    DeleteDC(dc);
 }
 
 void CamFilter::Render(int tw, int th, const GUID &subtype, uint8_t *out, const std::vector<uint8_t> &src, int sw, int sh) {
     int bpp = (subtype == MEDIASUBTYPE_RGB32) ? 4 : (subtype == MEDIASUBTYPE_YUY2) ? 2 : 3;
     size_t total = (size_t)tw * th * bpp;
-    memset(out, 0, total);
 
     float scale = (float)tw / sw;
     if ((float)th / sh < scale) scale = (float)th / sh;
@@ -743,6 +754,7 @@ void CamFilter::Render(int tw, int th, const GUID &subtype, uint8_t *out, const 
     if (dh < 1) dh = 1;
     if (dw > tw) dw = tw;
     if (dh > th) dh = th;
+    if (dw != tw || dh != th) memset(out, 0, total);
     int x0 = (tw - dw) / 2;
     int y0 = (th - dh) / 2;
 
@@ -872,6 +884,10 @@ void CamFilter::StopWorker() {
 }
 
 void CamFilter::Worker() {
+    struct TimerResolution {
+        TimerResolution() { timeBeginPeriod(1); }
+        ~TimerResolution() { timeEndPeriod(1); }
+    } timerResolution;
     IMemAllocator *alloc = m_pin ? m_pin->Allocator() : nullptr;
     IMemInputPin *memIn = m_pin ? m_pin->MemInput() : nullptr;
     if (!alloc || !memIn) return;
@@ -886,9 +902,8 @@ void CamFilter::Worker() {
     int tw = kFormats[idx].width, th = kFormats[idx].height;
     const GUID subtype = *kFormats[idx].subtype;
     int frameBytes = FrameBytes(tw, th, subtype);
-    std::vector<uint8_t> src, lastSrc;
-    int lastW = 0, lastH = 0;
-    bool haveLast = false;
+    FrameReader reader;
+    std::vector<uint8_t> rendered(frameBytes);
     REFERENCE_TIME rt = 0;
     auto next = std::chrono::steady_clock::now();
     const auto framePeriod = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
@@ -906,22 +921,32 @@ void CamFilter::Worker() {
         if (SUCCEEDED(sample->GetPointer(&dst)) && dst) {
             LONG cap = sample->GetSize();
             LONG n = cap < frameBytes ? cap : frameBytes;
-            if (n > 0) {
-                int sw = 0, sh = 0;
-                // Swap the read buffer with the last good frame: no extra copy per frame,
-                // and a seqlock collision repeats the previous frame instead of flashing black.
-                bool fresh = (n == frameBytes) && ReadFrame(src, sw, sh) && sw > 0 && sh > 0;
-                if (fresh) {
-                    src.swap(lastSrc);
-                    lastW = sw;
-                    lastH = sh;
-                    haveLast = true;
+            if (n == frameBytes) {
+                if (!m_view) OpenShared();
+                FrameState state = reader.poll(m_hdr, GetTickCount64());
+                if (state == FrameState::Repeat) {
+                    // Give a slightly late producer a short grace period before repeating the cached frame.
+                    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
+                    while (!m_stop && std::chrono::steady_clock::now() < deadline) {
+                        Sleep(1);
+                        state = reader.poll(m_hdr, GetTickCount64());
+                        if (state != FrameState::Repeat) break;
+                    }
                 }
-                if (haveLast) {
-                    Render(tw, th, subtype, dst, lastSrc, lastW, lastH);
-                } else {
-                    memset(dst, 0, (size_t)n);
+                switch (state) {
+                    case FrameState::Fresh:
+                        Render(tw, th, subtype, rendered.data(), reader.rgb, reader.width, reader.height);
+                        break;
+                    case FrameState::Offline:
+                        DrawOffline(rendered, tw, th);
+                        break;
+                    case FrameState::Repeat:
+                        break;
                 }
+                memcpy(dst, rendered.data(), rendered.size());
+            } else {
+                sample->Release();
+                break;
             }
             sample->SetActualDataLength(n);
             REFERENCE_TIME rtEnd = rt + kFrameDur;

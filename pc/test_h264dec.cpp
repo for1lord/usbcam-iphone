@@ -1,4 +1,4 @@
-#define _WIN32_WINNT 0x0601
+#define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <mfapi.h>
 #include <stdio.h>
@@ -34,6 +34,9 @@ int main(int argc, char **argv) {
     probe->Release();
 
     H264Decoder dec;
+    bool accelerate = argc < 6 || atoi(argv[5]) != 0;
+    int turn = argc >= 7 ? atoi(argv[6]) & 3 : 0;
+    dec.SetTurn(turn);
     std::vector<uint8_t> rgb;
     int outW = 0, outH = 0, frames = 0, decoded = 0, lastW = 0, lastH = 0;
     std::vector<H264NalRange> nals;
@@ -49,7 +52,7 @@ int main(int argc, char **argv) {
                 if (t == 5 || t == 7) key = true;
             }
         }
-        if (!dec.IsOpen() && key) dec.Init(au.data(), au.size(), hintW, hintH, 30);
+        if (!dec.IsOpen() && key) dec.Init(au.data(), au.size(), hintW, hintH, 30, accelerate);
         if (dec.IsOpen()) {
             if (dec.Decode(au.data(), au.size(), (int64_t)frames * 33, rgb, outW, outH)) {
                 decoded++;
@@ -67,7 +70,8 @@ int main(int argc, char **argv) {
         au.insert(au.end(), r.data, r.data + r.size);
     }
     flush();
-    bool ok = frames > 0 && decoded == frames && lastW > 0 && lastH > 0 && rgb.size() == (size_t)lastW * lastH * 3;
+    printf("D3D11 attached=%d gpu=%d\n", dec.Attached(), dec.UsingGpu());
+    bool ok = lastW == ((turn&1) ? hintH : hintW) && lastH == ((turn&1) ? hintW : hintH) && frames > 0 && decoded == frames && lastW > 0 && lastH > 0 && rgb.size() == (size_t)lastW * lastH * 3;
     printf("frames=%d decoded=%d size=%dx%d %s\n", frames, decoded, lastW, lastH, ok ? "OK" : "FAIL");
     if (ok) {
         FILE *o = fopen(argv[2], "wb");

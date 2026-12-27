@@ -42,10 +42,18 @@ jobs:
           $clang = Join-Path "${{ steps.toolchain.outputs.bin }}" "clang++.exe"
           & $clang --target=x86_64-w64-windows-gnu -std=c++17 -O2 -static `
             -o test_h264dec.exe pc/test_h264dec.cpp `
-            -lmfplat -lmfuuid -lwmcodecdspuuid -lstrmiids -lole32
+            -ld3d11 -ld3dcompiler_47 -lmfplat -lmfuuid -lwmcodecdspuuid -lstrmiids -lole32
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run H.264 decoder test
         run: |
           .\test_h264dec.exe pc/testdata/test_608x1080.264 out.ppm 608 1080
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test codec recovery and frame freshness
+        run: |
+          $clang = Join-Path "${{ steps.toolchain.outputs.bin }}" "clang++.exe"
+          & $clang --target=x86_64-w64-windows-gnu -std=c++17 -O2 -static -o test_stream.exe pc/test_stream.cpp -lwinmm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\test_stream.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
