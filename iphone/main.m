@@ -289,6 +289,7 @@ typedef NS_ENUM(NSInteger, StreamClientMode) {
 @interface CamViewController : UIViewController <AVCaptureVideoDataOutputSampleBufferDelegate, StreamClientDelegate>
 @property (nonatomic, strong) AVCaptureSession *session;
 @property (nonatomic, strong) AVCaptureVideoPreviewLayer *preview;
+@property (nonatomic, strong) UIButton *previewButton;
 @property (nonatomic, strong) AVCaptureVideoDataOutput *output;
 @property (nonatomic, strong) AVCaptureDeviceInput *videoInput;
 @property (nonatomic, strong) AVCaptureDevice *videoDevice;
@@ -423,10 +424,6 @@ typedef NS_ENUM(NSInteger, StreamClientMode) {
 
     self.session = [[AVCaptureSession alloc] init];
     self.session.sessionPreset = AVCaptureSessionPreset640x480;
-    self.preview = [AVCaptureVideoPreviewLayer layerWithSession:self.session];
-    self.preview.videoGravity = AVLayerVideoGravityResizeAspectFill;
-    self.preview.frame = self.view.bounds;
-    [self.view.layer insertSublayer:self.preview atIndex:0];
 
     self.statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(12, 60, self.view.bounds.size.width - 24, 40)];
     self.statusLabel.numberOfLines = 0;
@@ -434,6 +431,14 @@ typedef NS_ENUM(NSInteger, StreamClientMode) {
     self.statusLabel.font = [UIFont systemFontOfSize:13];
     self.statusLabel.text = @"Starting camera...";
     [self.view addSubview:self.statusLabel];
+
+    self.previewButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.previewButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.previewButton.backgroundColor = [UIColor colorWithWhite:0.25 alpha:1.0];
+    self.previewButton.layer.cornerRadius = 8;
+    [self.previewButton setTitle:@"Preview" forState:UIControlStateNormal];
+    [self.previewButton addTarget:self action:@selector(togglePreview) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:self.previewButton];
 
     self.panel = [[UIView alloc] init];
     self.panel.backgroundColor = [UIColor colorWithWhite:0.07 alpha:1.0];
@@ -532,6 +537,20 @@ typedef NS_ENUM(NSInteger, StreamClientMode) {
     [self updateDeviceOrientation];
 }
 
+- (void)togglePreview {
+    if (self.preview) {
+        [self.preview removeFromSuperlayer];
+        self.preview.session = nil;
+        self.preview = nil;
+    } else {
+        self.preview = [AVCaptureVideoPreviewLayer layerWithSession:self.session];
+        self.preview.videoGravity = AVLayerVideoGravityResizeAspectFill;
+        self.preview.frame = self.view.bounds;
+        [self.view.layer insertSublayer:self.preview atIndex:0];
+    }
+    [self.previewButton setTitle:(self.preview ? @"Hide" : @"Preview") forState:UIControlStateNormal];
+}
+
 - (void)settingsTapped {
     self.panel.hidden = !self.panel.hidden;
     self.statusLabel.hidden = !self.panel.hidden;
@@ -544,6 +563,7 @@ typedef NS_ENUM(NSInteger, StreamClientMode) {
     self.preview.frame = self.view.bounds;
     self.statusLabel.frame = CGRectMake(12, 60, w - 132, 40);
     self.settingsButton.frame = CGRectMake(w - 112, 56, 100, 36);
+    self.previewButton.frame = CGRectOffset(self.settingsButton.frame, 0, 44);
 
     self.panel.frame = self.view.bounds;
     const CGFloat rowH = 40;
@@ -1493,6 +1513,9 @@ static void H264OutputCallback(void *refCon, void *sourceFrameRefCon, OSStatus s
 
 @interface AppDelegate : UIResponder <UIApplicationDelegate>
 @property (nonatomic, strong) UIWindow *window;
+@property (nonatomic) CGFloat savedBrightness;
+@property (nonatomic) BOOL savedIdleTimerDisabled;
+@property (nonatomic) BOOL displayOverrideActive;
 @end
 
 @implementation AppDelegate
@@ -1501,6 +1524,37 @@ static void H264OutputCallback(void *refCon, void *sourceFrameRefCon, OSStatus s
     self.window.rootViewController = [[CamViewController alloc] init];
     [self.window makeKeyAndVisible];
     return YES;
+}
+
+- (void)applicationDidBecomeActive:(UIApplication *)application {
+    if (self.displayOverrideActive) return;
+    UIScreen *screen = self.window.screen;
+    self.savedBrightness = screen.brightness;
+    self.savedIdleTimerDisabled = application.idleTimerDisabled;
+    self.displayOverrideActive = YES;
+    application.idleTimerDisabled = YES;
+    screen.brightness = 0.0;
+}
+
+- (void)restoreDisplay:(UIApplication *)application {
+    if (!self.displayOverrideActive) return;
+    self.displayOverrideActive = NO;
+    self.window.screen.brightness = self.savedBrightness;
+    application.idleTimerDisabled = self.savedIdleTimerDisabled;
+}
+
+- (void)applicationWillResignActive:(UIApplication *)application {
+    [self restoreDisplay:application];
+}
+
+- (void)applicationDidEnterBackground:(UIApplication *)application {
+    [self restoreDisplay:application];
+    CamViewController *camera = (CamViewController *)self.window.rootViewController;
+    if (camera.preview) [camera togglePreview];
+}
+
+- (void)applicationWillTerminate:(UIApplication *)application {
+    [self restoreDisplay:application];
 }
 @end
 

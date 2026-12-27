@@ -47,7 +47,7 @@ Get the single release archive `USBCam-vX.Y.Z.zip` from [Releases](../../release
 ## Usage
 
 1. Connect the iPhone by USB.
-2. Open `USBCam` on the iPhone and keep it on screen.
+2. Open `USBCam` on the iPhone and keep it on screen. While active, the app minimizes brightness and prevents auto-lock. Both settings are restored when you leave the app. **Preview** and **Hide** toggle the phone preview without stopping the PC stream. The preview turns off when the app enters the background.
 3. Run `USBCamPC.exe`; install `USBCam.ipa` via Sideloadly if not installed yet.
 4. Select **"USB Cam (iPhone)"** in your app.
 5. Use **Open settings** in `USBCamPC.exe` or open `http://127.0.0.1:17777/control` to control the camera.
